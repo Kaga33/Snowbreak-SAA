@@ -1,10 +1,18 @@
-# coding:utf-8
 import sys
 from enum import Enum
 
 from PyQt5.QtCore import QLocale
-from qfluentwidgets import (qconfig, QConfig, ConfigItem, OptionsConfigItem, BoolValidator,
-                            OptionsValidator, Theme, ConfigSerializer)
+from qfluentwidgets import (
+    BoolValidator,
+    ConfigItem,
+    ConfigSerializer,
+    ConfigValidator,
+    OptionsConfigItem,
+    OptionsValidator,
+    QConfig,
+    Theme,
+    qconfig,
+)
 
 from .setting import CONFIG_FILE
 
@@ -32,66 +40,110 @@ def isWin11():
     return sys.platform == 'win32' and sys.getwindowsversion().build >= 22000
 
 
+class DailySwitchValidator(BoolValidator):
+    """旧版验证器把损坏的开关值回退为 True，涉及资源的操作必须明确开启。"""
+
+    def validate(self, value):
+        return type(value) is bool
+
+    def correct(self, value):
+        return value is True
+
+
+class DailyIndexValidator(OptionsValidator):
+    def validate(self, value):
+        return type(value) is int and super().validate(value)
+
+
+class ShopLimitValidator(ConfigValidator):
+    """损坏、越界或布尔值不能被截断成可用的消费额度。"""
+
+    def __init__(self, minimum, maximum, fallback):
+        self.minimum = minimum
+        self.maximum = maximum
+        self.fallback = fallback
+
+    def validate(self, value):
+        return type(value) is int and self.minimum <= value <= self.maximum
+
+    def correct(self, value):
+        return value if self.validate(value) else self.fallback
+
+
+class ShopSetting(ConfigItem):
+    """记录原始值能否通过校验，避免把损坏的预算修正为 0 后仍以不限额运行。"""
+
+    loaded_valid = None
+
+    def deserializeFrom(self, value):
+        self.loaded_valid = self.validator.validate(value)
+        super().deserializeFrom(value)
+
+
 class Config(QConfig):
     """ Config of application """
 
     # 主页面
-    date_tip = ConfigItem("home_interface_enter", "date_tip", None)
     LineEdit_game_directory = ConfigItem("home_interface_enter", "LineEdit_game_directory", "./")
     CheckBox_open_game_directly = ConfigItem("home_interface_enter", "CheckBox_open_game_directly", False,
-                                             BoolValidator())
+                                             DailySwitchValidator())
 
-    CheckBox_entry_1 = ConfigItem("home_interface_option", "CheckBox_entry", False, BoolValidator())
-    CheckBox_stamina_2 = ConfigItem("home_interface_option", "CheckBox_stamina", False, BoolValidator())
-    CheckBox_shop_3 = ConfigItem("home_interface_option", "CheckBox_shop", False, BoolValidator())
-    CheckBox_use_power_4 = ConfigItem("home_interface_option", "CheckBox_use_power", False, BoolValidator())
-    CheckBox_person_5 = ConfigItem("home_interface_option", "CheckBox_person", False, BoolValidator())
-    CheckBox_chasm_6 = ConfigItem("home_interface_option", "CheckBox_chasm", False, BoolValidator())
-    CheckBox_reward_7 = ConfigItem("home_interface_option", "CheckBox_reward", False, BoolValidator())
+    CheckBox_entry_1 = ConfigItem("home_interface_option", "CheckBox_entry", False, DailySwitchValidator())
+    CheckBox_stamina_2 = ConfigItem("home_interface_option", "CheckBox_stamina", False, DailySwitchValidator())
+    CheckBox_shop_3 = ConfigItem("home_interface_option", "CheckBox_shop", False, DailySwitchValidator())
+    CheckBox_use_power_4 = ConfigItem("home_interface_option", "CheckBox_use_power", False, DailySwitchValidator())
+    CheckBox_person_5 = ConfigItem("home_interface_option", "CheckBox_person", False, DailySwitchValidator())
+    CheckBox_chasm_6 = ConfigItem("home_interface_option", "CheckBox_chasm", False, DailySwitchValidator())
+    CheckBox_reward_7 = ConfigItem("home_interface_option", "CheckBox_reward", False, DailySwitchValidator())
 
-    CheckBox_buy_3 = ConfigItem("home_interface_shopping", "CheckBox_buy_3", False, BoolValidator())
-    CheckBox_buy_4 = ConfigItem("home_interface_shopping", "CheckBox_buy_4", False, BoolValidator())
-    CheckBox_buy_5 = ConfigItem("home_interface_shopping", "CheckBox_buy_5", False, BoolValidator())
-    CheckBox_buy_6 = ConfigItem("home_interface_shopping", "CheckBox_buy_6", False, BoolValidator())
-    CheckBox_buy_7 = ConfigItem("home_interface_shopping", "CheckBox_buy_7", False, BoolValidator())
-    CheckBox_buy_8 = ConfigItem("home_interface_shopping", "CheckBox_buy_8", False, BoolValidator())
-    CheckBox_buy_9 = ConfigItem("home_interface_shopping", "CheckBox_buy_9", False, BoolValidator())
-    CheckBox_buy_10 = ConfigItem("home_interface_shopping", "CheckBox_buy_10", False, BoolValidator())
-    CheckBox_buy_11 = ConfigItem("home_interface_shopping", "CheckBox_buy_11", False, BoolValidator())
-    CheckBox_buy_12 = ConfigItem("home_interface_shopping", "CheckBox_buy_12", False, BoolValidator())
-    CheckBox_buy_13 = ConfigItem("home_interface_shopping", "CheckBox_buy_13", False, BoolValidator())
-    CheckBox_buy_14 = ConfigItem("home_interface_shopping", "CheckBox_buy_14", False, BoolValidator())
-    CheckBox_buy_15 = ConfigItem("home_interface_shopping", "CheckBox_buy_15", False, BoolValidator())
+    collect_only = ConfigItem("home_interface_option", "collect_only", False, DailySwitchValidator())
+    character_order = OptionsConfigItem("daily_view", "character_order", 0, DailyIndexValidator([0, 1]))
+    shop_quantity = ShopSetting("daily_shop_limits", "quantity", 1, ShopLimitValidator(1, 99, 0))
+    shop_budget = ShopSetting("daily_shop_limits", "budget", 0, ShopLimitValidator(0, 99_999_999, 0))
+    shop_maximum = ShopSetting("daily_shop_limits", "maximum", False, DailySwitchValidator())
+    shop_unlimited = ShopSetting("daily_shop_limits", "unlimited", False, DailySwitchValidator())
 
-    item_person_0 = ConfigItem("home_interface_shopping_person", "item_person_0", False, BoolValidator())
-    item_person_1 = ConfigItem("home_interface_shopping_person", "item_person_1", False, BoolValidator())
-    item_person_2 = ConfigItem("home_interface_shopping_person", "item_person_2", False, BoolValidator())
-    item_person_3 = ConfigItem("home_interface_shopping_person", "item_person_3", False, BoolValidator())
-    item_person_4 = ConfigItem("home_interface_shopping_person", "item_person_4", False, BoolValidator())
-    item_person_5 = ConfigItem("home_interface_shopping_person", "item_person_5", False, BoolValidator())
-    item_person_6 = ConfigItem("home_interface_shopping_person", "item_person_6", False, BoolValidator())
-    item_person_7 = ConfigItem("home_interface_shopping_person", "item_person_7", False, BoolValidator())
-    item_person_8 = ConfigItem("home_interface_shopping_person", "item_person_8", False, BoolValidator())
-    item_person_9 = ConfigItem("home_interface_shopping_person", "item_person_9", False, BoolValidator())
-    item_person_10 = ConfigItem("home_interface_shopping_person", "item_person_10", False, BoolValidator())
-    item_person_11 = ConfigItem("home_interface_shopping_person", "item_person_11", False, BoolValidator())
-    item_person_12 = ConfigItem("home_interface_shopping_person", "item_person_12", False, BoolValidator())
-    item_person_13 = ConfigItem("home_interface_shopping_person", "item_person_13", False, BoolValidator())
+    CheckBox_buy_3 = ConfigItem("home_interface_shopping", "CheckBox_buy_3", False, DailySwitchValidator())
+    CheckBox_buy_4 = ConfigItem("home_interface_shopping", "CheckBox_buy_4", False, DailySwitchValidator())
+    CheckBox_buy_5 = ConfigItem("home_interface_shopping", "CheckBox_buy_5", False, DailySwitchValidator())
+    CheckBox_buy_6 = ConfigItem("home_interface_shopping", "CheckBox_buy_6", False, DailySwitchValidator())
+    CheckBox_buy_7 = ConfigItem("home_interface_shopping", "CheckBox_buy_7", False, DailySwitchValidator())
+    CheckBox_buy_8 = ConfigItem("home_interface_shopping", "CheckBox_buy_8", False, DailySwitchValidator())
+    CheckBox_buy_9 = ConfigItem("home_interface_shopping", "CheckBox_buy_9", False, DailySwitchValidator())
+    CheckBox_buy_10 = ConfigItem("home_interface_shopping", "CheckBox_buy_10", False, DailySwitchValidator())
+    CheckBox_buy_11 = ConfigItem("home_interface_shopping", "CheckBox_buy_11", False, DailySwitchValidator())
+    CheckBox_buy_12 = ConfigItem("home_interface_shopping", "CheckBox_buy_12", False, DailySwitchValidator())
+    CheckBox_buy_13 = ConfigItem("home_interface_shopping", "CheckBox_buy_13", False, DailySwitchValidator())
+    CheckBox_buy_14 = ConfigItem("home_interface_shopping", "CheckBox_buy_14", False, DailySwitchValidator())
+    CheckBox_buy_15 = ConfigItem("home_interface_shopping", "CheckBox_buy_15", False, DailySwitchValidator())
 
-    item_weapon_0 = ConfigItem("home_interface_shopping_weapon", "item_weapon_0", False, BoolValidator())
-    item_weapon_1 = ConfigItem("home_interface_shopping_weapon", "item_weapon_1", False, BoolValidator())
-    item_weapon_2 = ConfigItem("home_interface_shopping_weapon", "item_weapon_2", False, BoolValidator())
-    item_weapon_3 = ConfigItem("home_interface_shopping_weapon", "item_weapon_3", False, BoolValidator())
+    item_person_0 = ConfigItem("home_interface_shopping_person", "item_person_0", False, DailySwitchValidator())
+    item_person_1 = ConfigItem("home_interface_shopping_person", "item_person_1", False, DailySwitchValidator())
+    item_person_2 = ConfigItem("home_interface_shopping_person", "item_person_2", False, DailySwitchValidator())
+    item_person_3 = ConfigItem("home_interface_shopping_person", "item_person_3", False, DailySwitchValidator())
+    item_person_4 = ConfigItem("home_interface_shopping_person", "item_person_4", False, DailySwitchValidator())
+    item_person_5 = ConfigItem("home_interface_shopping_person", "item_person_5", False, DailySwitchValidator())
+    item_person_6 = ConfigItem("home_interface_shopping_person", "item_person_6", False, DailySwitchValidator())
+    item_person_7 = ConfigItem("home_interface_shopping_person", "item_person_7", False, DailySwitchValidator())
+    item_person_8 = ConfigItem("home_interface_shopping_person", "item_person_8", False, DailySwitchValidator())
+    item_person_9 = ConfigItem("home_interface_shopping_person", "item_person_9", False, DailySwitchValidator())
+    item_person_10 = ConfigItem("home_interface_shopping_person", "item_person_10", False, DailySwitchValidator())
+    item_person_11 = ConfigItem("home_interface_shopping_person", "item_person_11", False, DailySwitchValidator())
+    item_person_12 = ConfigItem("home_interface_shopping_person", "item_person_12", False, DailySwitchValidator())
+    item_person_13 = ConfigItem("home_interface_shopping_person", "item_person_13", False, DailySwitchValidator())
+
+    item_weapon_0 = ConfigItem("home_interface_shopping_weapon", "item_weapon_0", False, DailySwitchValidator())
+    item_weapon_1 = ConfigItem("home_interface_shopping_weapon", "item_weapon_1", False, DailySwitchValidator())
+    item_weapon_2 = ConfigItem("home_interface_shopping_weapon", "item_weapon_2", False, DailySwitchValidator())
+    item_weapon_3 = ConfigItem("home_interface_shopping_weapon", "item_weapon_3", False, DailySwitchValidator())
 
     ComboBox_after_use = OptionsConfigItem("home_interface_after_use", "ComboBox_after_use", 0,
-                                           OptionsValidator([-1, 0, 1, 2, 3]))
+                                           DailyIndexValidator([-1, 0, 1, 2, 3]))
     ComboBox_power_day = OptionsConfigItem("home_interface_power", "ComboBox_power_day", -1,
-                                           OptionsValidator([-1, 0, 1, 2, 3, 4, 5]))
+                                           DailyIndexValidator([-1, 0, 1, 2, 3, 4, 5]))
     ComboBox_power_usage = OptionsConfigItem("home_interface_power", "ComboBox_power_usage", -1,
-                                             OptionsValidator([-1, 0, 1, 2, 3, 4, 5]))
-    CheckBox_is_use_power = ConfigItem("home_interface_power", "CheckBox_is_use_power", False, BoolValidator())
-    update_data = ConfigItem("home_interface_power", "update_data", None)
-    task_name = ConfigItem("home_interface_power", "task_name", "")
+                                             DailyIndexValidator([-1, 0, 1]))
+    CheckBox_is_use_power = ConfigItem("home_interface_power", "CheckBox_is_use_power", False, DailySwitchValidator())
 
     LineEdit_c1 = ConfigItem("home_interface_person", "LineEdit_c1", "")
     LineEdit_c2 = ConfigItem("home_interface_person", "LineEdit_c2", "")
@@ -99,17 +151,17 @@ class Config(QConfig):
     LineEdit_c4 = ConfigItem("home_interface_person", "LineEdit_c4", "")
     # 角色总数，用于翻页
     all_characters = ConfigItem("home_interface_person", "all_characters", 37)
-    CheckBox_is_use_chip = ConfigItem("home_interface_person", "CheckBox_is_use_chip", False, BoolValidator())
+    CheckBox_is_use_chip = ConfigItem("home_interface_person", "CheckBox_is_use_chip", False, DailySwitchValidator())
 
-    CheckBox_mail = ConfigItem("home_interface_reward", "CheckBox_mail", False, BoolValidator())
-    CheckBox_fish_bait = ConfigItem("home_interface_reward", "CheckBox_fish_bait", False, BoolValidator())
-    CheckBox_dormitory = ConfigItem("home_interface_reward", "CheckBox_dormitory", False, BoolValidator())
-    CheckBox_redeem_code = ConfigItem("home_interface_reward", "CheckBox_redeem_code", False, BoolValidator())
+    CheckBox_mail = ConfigItem("home_interface_reward", "CheckBox_mail", False, DailySwitchValidator())
+    CheckBox_fish_bait = ConfigItem("home_interface_reward", "CheckBox_fish_bait", False, DailySwitchValidator())
+    CheckBox_dormitory = ConfigItem("home_interface_reward", "CheckBox_dormitory", False, DailySwitchValidator())
+    CheckBox_redeem_code = ConfigItem("home_interface_reward", "CheckBox_redeem_code", False, DailySwitchValidator())
     used_codes = ConfigItem("home_interface_reward", "used_codes", [])
     import_codes = ConfigItem("home_interface_reward", "import_codes", [])
 
     # main window
-    micaEnabled = ConfigItem("MainWindow", "MicaEnabled", isWin11(), BoolValidator())
+    micaEnabled = ConfigItem("MainWindow", "MicaEnabled", False, BoolValidator())
     language = OptionsConfigItem(
         "MainWindow", "Language", Language.AUTO, OptionsValidator(Language), LanguageSerializer(), restart=True)
     is_ocr = ConfigItem("MainWindow", "is_ocr", False, BoolValidator())
@@ -119,19 +171,20 @@ class Config(QConfig):
     position = ConfigItem("MainWindow", "position", None)
 
     # 设置相关
-    enter_interface = OptionsConfigItem("setting_personal", "enter_interface", 0, OptionsValidator([0, 1, 2]))
-    server_interface = OptionsConfigItem("setting_personal", "server_interface", 0, OptionsValidator([0, 1, 2, 3]))
-    checkUpdateAtStartUp = ConfigItem("Update", "CheckUpdateAtStartUp", True, BoolValidator())
+    enter_interface = OptionsConfigItem("setting_personal", "enter_interface", 1, OptionsValidator([0, 1, 2]))
+    # 旧配置中的 3 没有对应区服。无效值显示“请选择”，不能按默认服静默启动。
+    server_interface = OptionsConfigItem("setting_personal", "server_interface", 0,
+                                         DailyIndexValidator([-1, 0, 1, 2]))
     isLog = ConfigItem("setting_personal", "isLog", False, BoolValidator())
     showScreenshot = ConfigItem("setting_personal", "showScreenshot", False, BoolValidator())
     saveScaleCache = ConfigItem("setting_personal", "saveScaleCache", False, BoolValidator(), restart=True)
-    autoScaling = ConfigItem("setting_personal", "autoScaling", True, BoolValidator())
+    autoScaling = ConfigItem("setting_personal", "autoScaling", True, DailySwitchValidator())
     update_proxies = ConfigItem("Update", "update_proxies", '')
     cpu_support_avx2 = ConfigItem("about", "cpu_support_avx2", None)
     ocr_use_gpu = ConfigItem("setting_personal", "ocr_use_gpu", True, BoolValidator())
     is_resize = ConfigItem("setting_personal", "is_resize", None)
-    auto_start_task = ConfigItem("setting_personal", "auto_start_task", False, BoolValidator())
-    auto_boot_startup = ConfigItem("setting_personal", "auto_boot_startup", False, BoolValidator())
+    auto_start_task = ConfigItem("setting_personal", "auto_start_task", False, DailySwitchValidator())
+    auto_boot_startup = ConfigItem("setting_personal", "auto_boot_startup", False, DailySwitchValidator())
     inform_message = ConfigItem("setting_personal", "inform_message", True, BoolValidator())
 
     # 自动化相关
@@ -252,6 +305,17 @@ class Config(QConfig):
         1200
     )
 
+    def check_loaded_shop_limits(self):
+        # 旧配置没有 unlimited 时继续使用限额。不限额必须来自完整、类型正确的一组设置。
+        items = (self.shop_budget, self.shop_quantity, self.shop_maximum, self.shop_unlimited)
+        if any(item.loaded_valid is False for item in items) or (
+            self.shop_unlimited.value and not all(item.loaded_valid for item in items)
+        ):
+            self.shop_unlimited.value = False
+            self.shop_budget.value = 0
+
+
 config = Config()
 config.themeMode.value = Theme.AUTO
 qconfig.load(str(CONFIG_FILE.absolute()), config)
+config.check_loaded_shop_limits()

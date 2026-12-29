@@ -1,53 +1,50 @@
-# coding: utf-8
 import datetime
 import os.path
 import re
-import subprocess
 import sys
 import threading
 import time
+
 import cv2
 import numpy as np
-from PyQt5.QtCore import QSize, QTimer, QThread, Qt
-from PyQt5.QtGui import QIcon, QImage, QPixmap
-from PyQt5.QtWidgets import QApplication, QFrame
-from qfluentwidgets import FluentIcon as FIF, SystemThemeListener, isDarkTheme, MessageBox
-from qfluentwidgets import NavigationItemPosition, MSFluentWindow, SplashScreen, NavigationBarPushButton, FlyoutView, \
-    Flyout, setThemeColor
+from PyQt5.QtCore import QSize, Qt, QTimer
+from PyQt5.QtGui import QColor, QIcon, QImage, QPixmap
+from PyQt5.QtWidgets import QApplication, QFrame, QSizePolicy
+from qfluentwidgets import FluentIcon as FIF
+from qfluentwidgets import (
+    MessageBox,
+    MSFluentWindow,
+    NavigationItemPosition,
+    SplashScreen,
+    SystemThemeListener,
+    isDarkTheme,
+    setThemeColor,
+)
 
+from ..common import resource  # noqa: F401  注册 Qt 资源
+from ..common.config import config
+from ..common.icon import Icon
+from ..common.logger import logger
+from ..common.matcher import matcher
+from ..common.signal_bus import signalBus
+from ..modules.ocr import ocr
+from ..repackage.custom_message_box import CustomMessageBox
+from ..ui.daily_widgets import DARK, LIGHT
+from ..ui.display_interface import DisplayInterface
 from .additional_features import Additional
 from .help import Help
 from .home import Home
 from .ocr_replacement_table import OcrReplacementTable
 from .setting_interface import SettingInterface
 from .trigger import Trigger
-from ..common.config import config
-from ..common.icon import Icon
-from ..common.logger import logger
-from ..common.matcher import matcher
-from ..common.signal_bus import signalBus
-from ..common.utils import get_start_arguments, get_gitee_text, get_local_version, get_cloudflare_data, resolve_game_exe
-from ..modules.ocr import ocr
-from ..repackage.custom_message_box import CustomMessageBox
-from ..ui.display_interface import DisplayInterface
-from ..common import resource  # don't delete
-
-
-class InstallOcr(QThread):
-
-    def __init__(self, ocr_installer, parent=None):
-        super().__init__()
-        self.ocr_installer = ocr_installer
-        self.parent = parent
-
-    def run(self):
-        self.ocr_installer.install_ocr()
 
 
 class MainWindow(MSFluentWindow):
 
-    def __init__(self):
+    def __init__(self, self_check=False):
         super().__init__()
+        self.self_check = self_check
+        self.message_window = None
         self.initWindow()
 
         # create system theme listener
@@ -57,13 +54,13 @@ class MainWindow(MSFluentWindow):
         self.displayInterface = DisplayInterface(self)
         self.homeInterface = Home('Home Interface', self)
         self.additionalInterface = Additional('Additional Interface', self)
+        # 避免隐藏的小工具页面把日常窗口撑出高缩放显示器的工作区。
+        self.additionalInterface.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
         self.triggerInterface = Trigger('Trigger Interface', self)
 
         self.helpInterface = Help('Help Interface', self)
         self.tableInterface = OcrReplacementTable('Table Interface', self)
         self.settingInterface = SettingInterface(self)
-
-        self.support_button = NavigationBarPushButton(FIF.HEART, '赞赏', isSelectable=False)
 
         self.connectSignalToSlot()
 
@@ -71,8 +68,8 @@ class MainWindow(MSFluentWindow):
         self.initNavigation()
         self.splashScreen.finish()
 
-        self.updater = None
-        self.message_window = None
+        if self_check:
+            return
 
         # start theme listener
         self.themeListener.start()
@@ -82,97 +79,61 @@ class MainWindow(MSFluentWindow):
         ocr_thread.daemon = True
         ocr_thread.start()
 
-        # 如果勾选了自动打开游戏并且自动开始任务
-        if config.auto_start_task.value or '--auto' in sys.argv:
-            if self.homeInterface.CheckBox_open_game_directly.isChecked():
+        # 手动复查入口优先于已保存的自动开始设置。本次运行由用户自行决定何时开始。
+        if "--check-first" in sys.argv:
+            self.stackedWidget.setCurrentWidget(self.homeInterface, False)
+            self.homeInterface.check_capture()
+        elif config.auto_start_task.value or '--auto' in sys.argv:
+            if self.homeInterface.collect_only:
+                logger.info("纯领取模式请进入游戏主页后手动开始")
+            elif self.homeInterface.CheckBox_open_game_directly.isChecked():
                 if config.LineEdit_game_directory.value == './':
-                    logger.warn(f"未配置游戏路径，请先根据教程配置路径")
+                    logger.warning("未配置游戏路径，请先根据教程配置路径")
                 else:
-                    logger.info(f"开始自动运行日常")
+                    logger.info("开始自动运行日常")
                     self.homeInterface.on_start_button_click()
             else:
-                logger.warn(f'未勾选"自动打开游戏"')
-
-    def open_game_directly(self):
-        """直接启动游戏（兼容 Steam/Epic 与国服等不同目录结构）"""
-        start_path = os.path.normpath(config.LineEdit_game_directory.value)
-        game_channel = config.server_interface.value
-
-        exe_path = resolve_game_exe(start_path)
-        if not exe_path or not os.path.exists(exe_path):
-            logger.error(f"没有找到对应文件: {exe_path or '(empty)'}，请检查游戏路径: {start_path}")
-            return
-
-        try:
-            launch_args = get_start_arguments(start_path, game_channel, exe_path=exe_path)
-            if not launch_args:
-                logger.error(f"游戏启动失败未找到对应参数，start_path：{start_path}，game_channel:{game_channel}")
-                return
-
-            subprocess.Popen([exe_path] + launch_args)
-            logger.debug(f"正在启动 {exe_path} {launch_args}")
-
-        except Exception as e:
-            logger.error(f"出现报错: {e}")
+                logger.warning('未勾选"自动打开游戏"')
 
     def connectSignalToSlot(self):
         signalBus.micaEnableChanged.connect(self.setMicaEffectEnabled)
         signalBus.switchToSampleCard.connect(self.switchToSample)
         signalBus.showMessageBox.connect(self.showMessageBox)
         signalBus.showScreenshot.connect(self.showScreenshot)
-        # signalBus.check_ocr_progress.connect(self.update_ring)
 
     def initNavigation(self):
-        # self.navigationInterface.setAcrylicEnabled(True)
-
-        # TODO: add navigation items
+        # 图标按钮宽 64，左右各留 4。防止低缩放时隐藏滚动区的尺寸提示撑宽导航。
+        self.navigationInterface.setFixedWidth(72)
         self.addSubInterface(self.displayInterface, FIF.PHOTO, '展示页')
         self.addSubInterface(self.homeInterface, FIF.HOME, '主页', FIF.HOME_FILL)
         self.addSubInterface(self.additionalInterface, FIF.APPLICATION, '小工具')
         self.addSubInterface(self.triggerInterface, FIF.COMPLETED, '触发器')
         self.addSubInterface(self.tableInterface, FIF.SYNC, '替换表')
 
-        # add custom widget to bottom
-        self.navigationInterface.addWidget(
-            'avatar',
-            self.support_button,
-            self.onSupport,
-            NavigationItemPosition.BOTTOM
-        )
         self.addSubInterface(self.helpInterface, FIF.HELP, '帮助', position=NavigationItemPosition.BOTTOM)
         self.addSubInterface(
-            self.settingInterface, Icon.SETTINGS, self.tr('Settings'), Icon.SETTINGS_FILLED,
+            self.settingInterface, Icon.SETTINGS, '设置', Icon.SETTINGS_FILLED,
             NavigationItemPosition.BOTTOM)
 
-        self.stackedWidget.setCurrentIndex(config.enter_interface.value)
+        self.stackedWidget.setCurrentIndex(config.enter_interface.value, popOut=False)
 
     def init_ocr(self):
-        def benchmark(ocr_func, img, runs=30):
-            # 预热
-            for _ in range(10):
-                ocr_func(img, is_log=False)
-
-            # 正式测试
-            start = time.time()
-            for _ in range(runs):
-                ocr_func(img, is_log=False)
-            return (time.time() - start) / runs
-
-        ocr.instance_ocr()
-        # logger.info(f"区域截图识别每次平均耗时：{benchmark(ocr.run, 'app/resource/images/start_game/age.png')}")
+        try:
+            ocr.instance_ocr()
+        except Exception:
+            logger.exception("文字识别无法初始化，请检查模型文件及运行环境")
 
     def initWindow(self):
-        self.resize(960, 860)
-        self.setMinimumWidth(760)
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.setMinimumSize(min(856, screen.width()), min(618, screen.height()))
+        self.resize(min(1190, screen.width()), min(800, screen.height()))
         self.setWindowIcon(QIcon(':app/resource/images/logo.png'))
-        self.setWindowTitle('SAA尘白助手')
+        self.setWindowTitle('SAA 日常维护版')
 
-        setThemeColor("#009FAA")
-
-        # 触发重绘，使一开始的背景颜色正确
-        # self.setCustomBackgroundColor(QColor(240, 244, 249), QColor(32, 32, 32))
-        # self.setBackgroundColor(QColor(240, 244, 249))
+        setThemeColor("#009989")
         self.setMicaEffectEnabled(config.get(config.micaEnabled))
+        # 先恢复云母选项，避免背景过渡动画在禁用云母后仍以透明色结束。
+        self.setCustomBackgroundColor(QColor(LIGHT.base), QColor(DARK.base))
 
         # create splash screen
         self.splashScreen = SplashScreen(self.windowIcon(), self)
@@ -180,13 +141,11 @@ class MainWindow(MSFluentWindow):
         self.splashScreen.raise_()
 
         position = config.position.value
-        if position:
+        if isinstance(position, (tuple, list)) and len(position) == 2 and all(type(v) is int for v in position):
             self.move(position[0], position[1])
             self.show()
         else:
-            desktop = QApplication.primaryScreen().availableGeometry()
-            w, h = desktop.width(), desktop.height()
-            self.move(w // 2 - self.width() // 2, h // 2 - self.height() // 2)
+            self.move(screen.center() - self.rect().center())
             self.show()
         QApplication.processEvents()
 
@@ -194,37 +153,6 @@ class MainWindow(MSFluentWindow):
         super().resizeEvent(e)
         if hasattr(self, 'splashScreen'):
             self.splashScreen.resize(self.size())
-
-    # def update_ring(self, value, speed):
-    #     self.progressRing.setValue(value)
-    #     self.speed.setText(speed)
-
-    def yes_click(self):
-        self.check_ocr_thread = InstallOcr(self.ocr_installer)
-        try:
-            # self.content.setVisible(False)
-            # self.progressRing.setVisible(True)
-            # self.speed.setVisible(True)
-            self.check_ocr_thread.start()
-        except Exception as e:
-            print(e)
-            # traceback.print_exc()
-
-    def cancel_click(self):
-        self.close()
-
-    def onSupport(self):
-        view = FlyoutView(
-            title="赞助作者",
-            content="如果这个助手帮助到你，可以考虑赞助作者一杯奶茶(>ω･* )ﾉ",
-            image="asset/support.jpg",
-            isClosable=True,
-        )
-        view.widgetLayout.insertSpacing(1, 5)
-        view.widgetLayout.addSpacing(5)
-
-        w = Flyout.make(view, self.support_button, self)
-        view.closed.connect(w.close)
 
     def switchToSample(self, routeKey, index):
         """
@@ -313,9 +241,29 @@ class MainWindow(MSFluentWindow):
         config.set(config.position, position)
 
     def closeEvent(self, a0):
+        home = self.homeInterface
+        if home.tab_dialog is not None:
+            # 检查线程收尾前不得销毁窗口或关闭 OCR。
+            a0.ignore()
+            home.tab_dialog.reject()
+            return
+        home.window_probe.cancel()
+        if home.waiting_tasks is not None:
+            home.cancel_wait()
+        if home.start_thread is not None:
+            # 不销毁正在运行的 QThread。先停止输入，等收尾及窗口还原完成后再关闭。
+            a0.ignore()
+            if not getattr(self, "_closing_daily", False):
+                self._closing_daily = True
+                home.start_thread.stop()
+            return
+        if self.self_check:
+            super().closeEvent(a0)
+            return
         ocr.stop_ocr()
-        self.themeListener.terminate()
-        self.themeListener.deleteLater()
+        if self.themeListener.isRunning():
+            self.themeListener.terminate()
+            self.themeListener.wait()
         try:
             # 保存日志到文件
             self.save_log()
@@ -323,9 +271,8 @@ class MainWindow(MSFluentWindow):
             # 保存缩放数据
             if config.saveScaleCache.value:
                 matcher.save_scale_cache()
-        except Exception as e:
-            logger.error(e)
-            # traceback.print_exc()
+        except Exception:
+            logger.exception("关闭助手时保存本地记录失败")
         super().closeEvent(a0)
 
     def _onThemeChangedFinished(self):
@@ -341,8 +288,6 @@ class MainWindow(MSFluentWindow):
             w = self.settingInterface
             self.stackedWidget.setCurrentWidget(w, False)
             w.scrollToAboutCard()
-            if self.updater:
-                self.settingInterface.start_download(self.updater)
         else:
             pass
 
@@ -358,7 +303,7 @@ class MainWindow(MSFluentWindow):
                 ndarray = np.expand_dims(ndarray, axis=-1)
                 ndarray = np.repeat(ndarray, 3, axis=-1)
 
-            height, width, channel = ndarray.shape
+            height, width, _ = ndarray.shape
             bytes_per_line = 3 * width
             # 显示需要rgb格式
             ndarray = cv2.cvtColor(ndarray, cv2.COLOR_BGR2RGB)

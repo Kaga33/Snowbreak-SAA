@@ -82,7 +82,7 @@ if __name__ == "__main__":
     model = ONNXPaddleOcr(use_angle_cls=True, use_gpu=True)
 
     img = cv2.imread(
-        "D:\\Learning\\Project\\auto_chenbai\\app\\modules\\onnxocr\\test_images\\img.png"
+        "app/resource/images/start_game/age.png"
     )
     s = time.time()
     result = model.ocr(img)

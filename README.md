@@ -1,141 +1,79 @@
-<div align="center">
-    <h1>
-        <img src="./asset/logo.png" width="200"/>
-        <br/>
-        尘白禁区自动化助手
-    </h1>
-    <h2>Snowbreak Auto Assistant</h2>
-<br/>
+# SAA 日常维护版 · 尘白禁区
 
-![Static Badge](https://img.shields.io/badge/platfrom-Windows-%2329F1FF)
-![GitHub Release](https://img.shields.io/github/v/release/LaoZhuJackson/SnowbreakAutoAssistant?color=%2329F1FF)
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/LaoZhuJackson/SnowbreakAutoAssistant/total?color=%2329F1FF)
-[![Static Badge](https://img.shields.io/badge/QQ_Group-996710620-%2329F1FF)](https://qm.qq.com/q/CIvpwI3qVy)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaoZhuJackson/SnowbreakAutoAssistant)
+**2.0.7-daily.13 · Windows x64 · 2026-12-30**
 
-简体中文 | <a href="docs/README_en.md">English</a>
-</div>
+[下载 Windows 便携版](https://github.com/Kaga33/Snowbreak-SAA/releases/download/v2.0.7-daily.13/SAA-Daily-2.0.7-daily.13-win-x64.zip)　·　[版本与校验值](https://github.com/Kaga33/Snowbreak-SAA/releases/latest)　·　[使用帮助](docs/help.md)　·　[问题反馈](https://github.com/Kaga33/Snowbreak-SAA/issues)
 
-## ✨功能介绍
+**维护说明**　Kaga33 在这里独立维护 SAA 的日常流程。项目从 [LaoZhuJackson 的 SnowbreakAutoAssistant 归档主线](https://github.com/LaoZhuJackson/SnowbreakAutoAssistant/commit/2b4517c1ca9db3011ef284e7175431799258eba7) 分叉，保留原作者和贡献者的提交历史。原仓库管理权未转移。本项目与游戏官方无隶属关系，和安卡版 2.3.x 的配置、功能及任务顺序可能不同。
 
-> [!Warning]
-> 
-> 2.0版本后所有任务支持窗口被遮挡，鼠标点击采取了一种取巧的方式最小化干扰用户操作，部分不需要鼠标操作的任务可以实现纯后台
-> 只适配16:9的屏幕，支持全屏和窗口化，其他比例可以打开设置里的自动缩放功能，会自动将游戏窗口缩放并放在左上角（必须得贴着左上角）
+本版跳过已下线的活动和凭证，支持纯领取、勾选角色碎片、按装甲首发时间排序和商店预算。新安装默认关闭所有任务，商店预算为 0。反馈问题请使用本仓库的 Issues，只提交已脱敏的摘要。请勿向归档上游提交本版问题。
 
-### ✨功能列表
-<details><summary>👉 点击查看画大饼进度 👈</summary>
+**账号风险**　[《西山居游戏使用协议》](https://help.xoyo.com/agreement?name=kingsoft-network-game-agreement) 第 3.6(d) 条涉及未经许可自动完成任务的软件，使用可能导致账号终止。第 5.6 条还涉及妨碍公平的第三方软件的制作、传播和使用。未核实到游戏方授权。请先了解适用条款，风险提示不能代替许可。其他渠道以相应协议为准。
 
-✅ 登录游戏
+## 第一次使用
 
-✅ 领取每日物资：邮件，好友体力，供应站体力，鱼饵，宿舍拼图
+1. 下载名称以 `-win-x64.zip` 结尾的便携包，核对同一发布页的 `SHA256SUMS.txt`。完整解压到新的可写目录，保留相邻文件。不要覆盖旧版或复制整份旧配置。
+2. 需要支持 AVX2 的 x64 处理器。打开 `先检查窗口.cmd`，选择游戏渠道，在游戏主页点击“检查窗口”。窗口检查不会执行任务。未选择渠道时，设置后再检查一次。
+3. 确认权限和使用风险后再决定是否执行。“纯领取”不购买或刷取资源。“自定义”只执行加入清单的任务。按 F1 可开始或请求停止，已提交的操作无法撤销。
 
-✅ 商店购买
+## 日常主页
 
-✅ 刷取活动材料
+- **检查窗口**　底栏可单独检查当前渠道的游戏画面。只读取一帧，不启动游戏、不输入、不保存图片，也不会替换执行报告。检查成功后仍需手动开始。
+- **纯领取**　在游戏主页选好渠道，切到“纯领取”，点击“开始执行”或按 F1。只检查好友体力、供应站明确免费的每日配给箱、日常和定期任务奖励。不会自动启动、登录、刷体力、兑换、购买或退出。切换模式不会开始执行，也不会覆盖自定义清单。
+- **自定义**　点击左侧任务名查看设置，勾选任务或点右侧“加入清单”才会执行。选择自动保存，顶部显示检查提示和运行进度。
+- **角色碎片**　直接勾选头像卡片，最多四位，点箭头提前一位，点 × 移除。默认按队员归类。“最新上线”按各套装甲在[国服首次开放获取的日期](docs/OPERATIVE_RELEASES.md)倒序排列。“已选”始终按刷取顺序显示。可按星级、队员名或装甲代号筛选。22 名队员的 54 套装甲都有内置示意头像，公开包不附带单独的角色立绘。请按[姓名和代号](docs/OPERATIVES.md)确认装甲。请自行核对速战是否已解锁。选择角色不会开启记忆嵌片。
+- **商店限额**　默认预算为 0，跳过购买。选好商品、将商店加入清单后，可设本轮通用银总额，或单独勾选“不设预算”。每种最多 1 至 99 件，默认 1 件。“最大”单独开启。**同时勾选“不设预算”和“最大”可能用完通用银。** 取消“不设预算”会恢复原额度。设置会保存，每轮重新累计。
+- **执行报告**　底栏可切换最新报告与详细日志。报告保留最近一轮的顺序、耗时、状态和原因，可复制摘要。显示“结果未确认”时请先核对游戏内记录，不要立即重跑。
+- 原有维护版的四个角色字段仍可读，已知全名可对应到代号。未收录的旧值保留供移除，执行时跳过。新包使用独立设置，不会自动读取上一份便携包。
 
-✅ 每日角色碎片
+## 日常范围
 
-✅ 精神拟境扫荡
+| 任务 | 本版行为 |
+| --- | --- |
+| 自动登录 | 确认游戏主页后继续。自动打开游戏需另行选中并设置目录。 |
+| 领取物资 | 在好友页核对“一键收赠”。从主页直达供应站，只有每日物资配给箱明确显示“免费领取”才会领取。邮件、鱼饵、宿舍和手动导入的兑换码可单独设置。 |
+| 商店购买 | 仅处理勾选的常规物资。两帧核对商品、数量和通用银总价。设有预算时，超出余额的订单跳过。只显示币标、价格有歧义或回执不明时停止购买。 |
+| 常规后勤 | 需在设置里明确选中常规后勤。只选“浴火之战 → 深渊”，按游戏的“最大”次数速战，可能用完可用感知。核对每次 40 感知、次数与总消耗，无法核对时停止本项。旧活动模式、未选择及无效选项均不会改刷其他关卡或用药。使用临期体力药还需启用开关并指定天数。 |
+| 角色碎片 | 按勾选顺序查找已收录的装甲。首屏稳定后再查找，翻页时保留重叠的卡片。默认不使用记忆嵌片。 |
+| 精神拟境 | 沿用上游时段，按本机时间判断。未开放或次数不足时跳过。 |
+| 任务奖励 | 从游戏主页进入任务。按左侧高亮行先查日常，再查定期。跳过活动和凭证。首次看到完整道具提示后至少等 2 秒，连续核对标题和关闭提示后只点一次底部文字，再核对原标签和领取按钮。无法确认时停下，保留当前页面供核对。 |
 
-✅ 完成日常后领取奖励
+返回主页时若出现跨日提示，会核对完整的“检测到时间节点变化，需要更新数据”和“确定”按钮。刷新期间请等待画面恢复。取帧失败或未确认主页时停止。
 
-✅ 自动钓鱼（纯后台）
+日常流程不依赖旧活动日程、远程坐标、在线兑换码或旧版更新服务。没有据此推断游戏停服日期。小工具与触发器沿用上游实现，本次未逐项适配。
 
-✅ 信源解析方案计算
+## 窗口与排查
 
-✅ 周常20关
+- 正常启动请打开 `SAA-Daily.exe`。`先检查窗口.cmd` 或 `SAA-Daily.exe --check-first` 只在这一次启动中忽略已保存的自动开始和 `--auto`，不会修改个人偏好。
+- 遇到 Windows 错误 5，先核对运行权限。建议游戏和助手都使用普通权限。若游戏必须提权，请先确认程序来源和校验值。仅在信任本版时再考虑以管理员身份运行 `先检查窗口.cmd`。仍被拒绝请停止操作。程序不会自行提权。参见 [Windows 错误码](https://learn.microsoft.com/zh-cn/windows/win32/debug/system-error-codes--0-499-)和[应用程序权限清单](https://learn.microsoft.com/zh-cn/windows/win32/sbscs/application-manifests)。
+- `SAA-Daily.exe --self-check` 离线加载界面、帮助、识别模型及样图，忽略自动开始，不连接游戏。若有本地 `portraits` 文件夹，也会核对全部头像。退出码 0 表示通过。
 
-✅ 心动水弹
+**只测标签切换**　在游戏里打开“任务”，停在“日常”或“定期”。回到助手，点“任务奖励 → 检查任务标签”，或直接打开 `检查任务标签.cmd`（`SAA-Daily.exe --check-task-tabs`）。点弹窗右下角的“开始检查”，松开键鼠。助手会先等 1 秒空闲，再尝试切换并返回。两次操作各最多点一次，不领取、不存图、不改执行报告。未点出第一步时，部分结果允许手动重试。底栏“检查窗口”仍只读取一帧。
 
-✅ 验证战场（新迷宫）
+**单独复查任务奖励**　先看游戏中是否已经到账。需要再检查时，手动回到游戏主页，在“自定义”中只勾选“任务奖励”，完成后选“无动作”。不必重跑已完成的碎片、拟境或其他任务。详见[故障排查](docs/help.md#任务奖励未完成)。
 
-✅ 异星守护（无尽和闯关）
+**验证边界**　开发版在简体中文 4K 客户端分轮验证了好友收赠操作、深渊速战、两个角色的碎片速战、拟境排行领奖和日常、定期领奖后返回主页。供应站只识别到币标和 0 时会跳过。商店购买和跨日刷新后的自动恢复尚未实机验证。公开包采用 CPU 版 ONNX Runtime，经过离线回归和程序自检，没有重复消耗资源进行整轮实测。客户端版本、语言、遮挡和缩放都会影响识别。
 
-✅ 猜心对局
+## 源码运行与构建
 
-✅ 妮塔E技能自动qte
+公开便携包在 Windows x64 上使用 uv 管理的 CPython 3.10.20 构建。请在全新源码副本的根目录执行下列命令。许可收集脚本会核对运行环境和依赖版本。
 
-✅ 深浅色适配
+```powershell
+uv venv --managed-python --python 3.10.20 .venv
+uv pip sync --python .venv\Scripts\python.exe requirements-daily.lock
+$py = ".\.venv\Scripts\python.exe"
+& $py -B -X utf8 -m unittest discover -s tests -v
+& $py -B -X utf8 SAA.py --self-check
+& $py -B -X utf8 -m PyInstaller --distpath dist/2.0.7-daily.13 SAA-Daily.spec
+& $py -B -X utf8 tools/collect_licenses.py dist/2.0.7-daily.13/SAA-Daily/licenses
+```
 
-✅ 自动采集触发器
+程序位于 `dist/2.0.7-daily.13/SAA-Daily`。`SAA.py` 是源码入口，`SAA-Daily.spec` 为构建脚本。立绘为本地可选项，见[头像与取景](docs/OPERATIVES.md#本地头像)。提交改动前请阅读[开发说明](docs/developer.md)和[维护交接](docs/HANDOFF.md)。
 
-✅ 运行自动缩放比例
+## 许可与来源
 
-✅ 自动更新版本坐标和日程提醒数据
+本版保留 [GNU GPL 第 3 版](LICENSE)。2026-12-29 的修改包括停用活动和凭证流程、调整识别与超时、修复停止行为、重做日常页与角色选择、修复长列表滚动、加入纯领取和商店限额、绘制装甲示意头像、接入离线立绘和队列头像、支持按装甲首发日期排序、增加可选的不限额模式、记录最近一轮报告、增加独立窗口检查并区分取帧失败原因、修复任务标题裁切和领奖失败后退回主页的问题、更新风险说明、增加离线测试与独立打包入口。2026-12-30 根据当前 PC 任务页补充侧栏选中状态、标签顺序和完整领取按钮核对，并提供独立的任务标签检查。随后将检查入口加入两种模式，补充键鼠空闲等待和中断原因提示。根据实机领奖结果，改为核对并关闭道具提示，等待原任务页恢复。随后适配“我的好友”和主页供应站入口，按难度位置核对“深渊”，补充滚动中断保护和失败报告。本次补充好友侧栏校验、并排常规和活动卡片判别、跨日刷新以及速战次数和消耗核对。随后调整角色首屏等待和翻页距离，增加道具弹窗等待和供应站入口复核。原项目及贡献者见 [上游仓库](https://github.com/LaoZhuJackson/SnowbreakAutoAssistant) 和 [上游贡献记录](https://github.com/LaoZhuJackson/SnowbreakAutoAssistant/graphs/contributors)。
 
-✅ SAA直接启动游戏
+2026-12-30 的首个公开版本还更新了项目和反馈入口，移除旧的更新接口、调试材料、过时的发布工具与展示插画。按键文字匹配改用 RapidFuzz。采用 CPU 版 ONNX Runtime，附上第三方声明及构建资料。
 
-✅ 适配n卡和a卡的gpu加速
-
-✅ 开机自启
-
-✅ 体力恢复通知
-
-✅ 自动兑换兑换码
-
-⬜ 按摩
-
-⬜ 更新日志展示
-
-⬜ 全局快捷键
-
-⬜ 自动抽卡
-
-</details>
-
-### ⚡使用说明&开发文档
-
-> [!Important]
->
-> SAA文档站:https://saadocs.netlify.app/
-
-演示视频：[芬妮舞狮](https://space.bilibili.com/3546763489184642?spm_id_from=333.337.search-card.all.click)
-
-### ✨ 运行
-
-<details>
-<summary>👉 点击展开多张运行截图 👈</summary>
-<div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;">
-  <img src="./asset/1.png" style="width: 45%; max-width: 300px; object-fit: contain;" />
-  <img src="./asset/2.png" style="width: 45%; max-width: 300px; object-fit: contain;" />
-  <img src="./asset/3.png" style="width: 45%; max-width: 300px; object-fit: contain;" />
-  <img src="./asset/4.png" style="width: 45%; max-width: 300px; object-fit: contain;" />
-</div>
-</details>
-
-### 📌下载
-
-- [Github Release](https://github.com/LaoZhuJackson/SnowbreakAutoAssistant/releases)
-
-## ❤️相关项目
-
-- OCR文字识别 https://github.com/jingsongliujing/OnnxOCR
-- 三月七星穹铁道助手 https://github.com/moesnow/March7thAssistant
-- maa明日方舟助手 https://github.com/MaaAssistantArknights/MaaAssistantArknights
-- 图形界面组件库 https://github.com/zhiyiYo/PyQt-Fluent-Widgets
-
-## 🚧SAA仓库状态
-
-![Alt](https://repobeats.axiom.co/api/embed/0ceb9f68a219c51ebc15ebeb8be43535880464c7.svg "Repobeats analytics image")
-
-## 🌟Star 趋势
-
-[![star趋势](https://starchart.cc/LaoZhuJackson/SnowbreakAutoAssistant.svg?variant=adaptive)](https://starchart.cc/LaoZhuJackson/SnowbreakAutoAssistant)
-
-## 📝License
-
-> [!Note]
->
-> GPLv3 License
-[LICENSE](https://github.com/LaoZhuJackson/SnowbreakAutoAssistant/blob/main/LICENSE)
-
-## 👍赞助
-
-- 微信
-
-<img src="./asset/support.jpg" width="200"/>
-
-- 爱发电
-
-<img src="./asset/support.png" width="200"/>
+本程序按 GPLv3 提供，不作担保。发行页附有[对应源码](https://github.com/Kaga33/Snowbreak-SAA/releases/download/v2.0.7-daily.13/SAA-Daily-2.0.7-daily.13-source.zip)。游戏相关标识、识别模板、模型和依赖的权利与条款须分别核对，详见[第三方声明](THIRD_PARTY.md)。源码许可不代表游戏方许可自动化操作或再分发游戏素材。

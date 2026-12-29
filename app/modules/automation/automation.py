@@ -5,15 +5,18 @@ import time
 from datetime import datetime, timedelta
 
 import cv2
-import win32gui
 import win32clipboard
 import win32con
+import win32gui
 
 from app.common.config import config
+from app.common.confirmation import ConfirmationInterrupted, raw_ocr, raw_text_required
 from app.common.image_utils import ImageUtils
 from app.common.matcher import matcher
 from app.common.signal_bus import signalBus
-from app.common.utils import random_rectangle_point, get_hwnd
+from app.common.utils import random_rectangle_point
+from app.common.window_status import CaptureError, WindowStatus, get_hwnd
+from app.modules.automation.day_refresh import DayRefresh
 from app.modules.automation.input import Input
 from app.modules.automation.screenshot import Screenshot
 from app.modules.automation.timer import Timer
@@ -21,23 +24,12 @@ from app.modules.ocr import ocr
 
 
 def atoms(func):
-    """
-    用于各种原子操作中实现立即停止的装饰器
-    :param func:
-    :return:
-    """
+    """停止后不再开始新的操作。已按下的按键和鼠标仍允许释放。"""
 
     @functools.wraps(func)
-    def wrapper(*args, **kwargs):
-        # 检查self.running是否为false
-        if not args[0].running:
-            raise Exception("已停止")
-        else:
-            # 判断是否暂停
-            if args[0].pause:
-                # 每次执行完原子函数后，等待外部条件重新开始
-                args[0].pause_event.wait()  # 等待外部触发继续执行
-        return func(*args, **kwargs)
+    def wrapper(self, *args, **kwargs):
+        self.check_running()
+        return func(self, *args, **kwargs)
 
     return wrapper
 
@@ -47,20 +39,23 @@ class Automation:
     自动化管理类，用于管理与游戏窗口相关的自动化操作。
     """
 
+    # 诊断实例单独关闭调试画面信号。不要修改全局开关或影响其他任务。
+    allow_debug_screenshots = True
+
     def __init__(self, window_title, window_class, logger):
         """
         :param window_title: 游戏窗口的标题。
         :param window_class: 是启动器还是游戏窗口
         :param logger: 用于记录日志的Logger对象，可选参数。
         """
-        # 启动器截图和操作的窗口句柄不同
-        self.screenshot_hwnd = win32gui.FindWindow(None, window_title)
+        # 截图和输入使用同一个已核对窗口类的游戏窗口。
         self.window_title = window_title
         self.window_class = window_class
         # self.is_starter = window_class != config.LineEdit_game_class.value
         self.is_starter = False
         self.logger = logger
         self.hwnd = self.get_hwnd()
+        self.screenshot_hwnd = self.hwnd
         self.screenshot = Screenshot(self.logger)
         # 当前截图
         self.current_screenshot = None
@@ -72,25 +67,33 @@ class Automation:
         self.ocr_result = None
 
         self.running = True
-        self.pause = False
+        self.paused = False
         self.pause_event = threading.Event()  # 用来控制暂停
 
         self._init_input()
 
+    def check_running(self):
+        if self.paused and self.running:
+            self.pause_event.wait()
+        if not self.running:
+            raise RuntimeError("已停止")
+
     def _init_input(self):
-        self.input_handler = Input(self.hwnd, self.logger)
-        # 鼠标部分
-        self.move_click = self.input_handler.move_click
-        self.mouse_click = self.input_handler.mouse_click
-        self.mouse_down = self.input_handler.mouse_down
+        self.input_handler = Input(self.hwnd, self.logger, self.check_running)
+
+        def guarded(action):
+            @functools.wraps(action)
+            def send(*args, **kwargs):
+                self.check_running()
+                return action(*args, **kwargs)
+            return send
+
+        for name in ("move_click", "mouse_click", "mouse_down", "mouse_scroll", "move_to", "press_key", "key_down"):
+            setattr(self, name, guarded(getattr(self.input_handler, name)))
         self.mouse_up = self.input_handler.mouse_up
-        self.mouse_scroll = self.input_handler.mouse_scroll
-        self.move_to = self.input_handler.move_to
-        # 按键部分
-        self.press_key = self.input_handler.press_key
-        self.key_down = self.input_handler.key_down
         self.key_up = self.input_handler.key_up
 
+    @atoms
     def type_string(self, text):
         """
         向句柄窗口粘贴文本内容
@@ -109,6 +112,7 @@ class Automation:
             # 激活目标窗口
             # win32gui.SetForegroundWindow(self.hwnd)
 
+            self.check_running()
             # 发送粘贴命令 (Shift+Insert)
             win32gui.PostMessage(self.hwnd, win32con.WM_KEYDOWN, win32con.VK_SHIFT, 0)
             win32gui.PostMessage(self.hwnd, win32con.WM_KEYDOWN, win32con.VK_INSERT, 0)
@@ -125,56 +129,65 @@ class Automation:
             self.logger.info(f"找到窗口 {self.window_title} 的句柄为：{hwnd}")
             return hwnd
         else:
-            raise ValueError(f"未找到{self.window_title}的句柄")
+            raise CaptureError(WindowStatus.MISSING)
+
+    def is_home(self):
+        """同一帧同时识别到两个主页锚点才允许执行依赖主页位置的操作。"""
+        return bool(self.find_element('基地', 'text', include=False,
+                                      crop=(1598 / 1920, 678 / 1080, 1661 / 1920, 736 / 1080))
+                    and self.find_element('任务', 'text', include=False,
+                                          crop=(1452 / 1920, 327 / 1080, 1529 / 1920, 376 / 1080)))
 
     def back_to_home(self):
         timeout = Timer(10).start()
-        while True:
-            self.take_screenshot()
-            if self.find_element('基地', 'text', crop=(
-                    1598 / 1920, 678 / 1080, 1661 / 1920, 736 / 1080)) and self.find_element('任务', 'text', crop=(
-                    1452 / 1920, 327 / 1080, 1529 / 1920, 376 / 1080)):
-                break
-            elif self.click_element('app/resource/images/reward/home.png', 'image', threshold=0.5,
-                                    crop=(1580 / 1920, 18 / 1080, 1701 / 1920, 120 / 1080)):
-                time.sleep(0.5)
+        deadline = time.monotonic() + 10
+        refresh = DayRefresh()
+        while not timeout.reached():
+            with raw_ocr():
+                if self.take_screenshot() is None:
+                    raise CaptureError(WindowStatus.FAILED)
+            if self.is_home():
+                return True
+            was_sent = refresh.sent
+            if refresh.update(self, deadline):
+                if refresh.sent and not was_sent:
+                    # 实机跨日确认后会短暂黑屏。过渡期间不取图、不发输入，响应用户停止。
+                    for _ in range(32):
+                        self.check_running()
+                        time.sleep(0.25)
+                    timeout.reset()
+                    deadline = time.monotonic() + 10
+                else:
+                    time.sleep(0.4)
                 continue
-            elif self.click_element("取消", "text", crop=(463 / 1920, 728 / 1080, 560 / 1920, 790 / 1080)):
-                break
-            else:
-                self.press_key('esc')
-                time.sleep(0.5)
-
-            if timeout.reached():
-                self.logger.error("返回主页面超时")
-                break
+            if not self.click_element('app/resource/images/reward/home.png', 'image', threshold=0.5,
+                                      crop=(1580 / 1920, 18 / 1080, 1701 / 1920, 120 / 1080)):
+                if not self.click_element("取消", "text", crop=(463 / 1920, 728 / 1080, 560 / 1920, 790 / 1080)):
+                    self.press_key('esc')
+            # 点击取消或主页图标只代表发出操作，下一帧还需重新确认。
+            time.sleep(0.5)
+        if refresh.pending:
+            raise TimeoutError("跨日刷新后未确认游戏主页，已停止操作")
+        raise TimeoutError("未能确认已返回主页，停止后续操作")
 
     @atoms
     def take_screenshot(self, crop=(0, 0, 1, 1), is_interval=True):
-        """
-        捕获游戏窗口的截图。
-        :param is_interval:
-        :param crop: 截图的裁剪区域，格式为(x1, y1, width, height)，默认为全屏。
-        :return: 成功时返回截图及其位置和缩放因子，失败时抛出异常。
-        """
-        try:
-            result = self.screenshot.screenshot(self.screenshot_hwnd, (0, 0, 1, 1), self.is_starter,
-                                                is_interval=is_interval)
-            if result:
-                self.first_screenshot, self.scale_x, self.scale_y, self.relative_pos = result
-                if crop != (0, 0, 1, 1):
-                    self.current_screenshot, self.relative_pos = ImageUtils.crop_image(self.first_screenshot, crop,
-                                                                                       self.hwnd)
-                else:
-                    self.current_screenshot = self.first_screenshot
-                # self.logger.debug(f"缩放比例为：({self.scale_x},{self.scale_y})")
-                return result
-            else:
-                # 为none的时候已经在screenshot中log了，此处无需再log
-                self.current_screenshot = None
-        except Exception as e:
-            # print(traceback.format_exc())
-            self.logger.error(f"截图失败：{e}")
+        """截图失败时丢弃旧画面与 OCR 结果，避免按上一个页面的位置继续输入。"""
+        self.first_screenshot = self.current_screenshot = self.relative_pos = None
+        self.ocr_result = []
+        self._input_at_capture = None
+        stamp = Input.last_input() if raw_text_required.get() else None
+        result = self.screenshot.screenshot(self.screenshot_hwnd, (0, 0, 1, 1), self.is_starter,
+                                            is_interval=is_interval)
+        if not result:
+            raise CaptureError(getattr(self.screenshot, "failure", None))
+        image, self.scale_x, self.scale_y, position = result
+        current = image
+        if crop != (0, 0, 1, 1):
+            current, position = ImageUtils.crop_image(image, crop, self.hwnd)
+        self.first_screenshot, self.current_screenshot, self.relative_pos = image, current, position
+        self._input_at_capture = stamp
+        return result
 
     def calculate_positions(self, max_loc):
         """
@@ -298,7 +311,8 @@ class Automation:
         except Exception as e:
             # print(traceback.format_exc())
             self.logger.error(f"OCR识别失败：{e}")
-            self.ocr_result = []  # 确保在异常情况下，ocr_result为列表类型
+            self.ocr_result = []
+            raise
 
     def calculate_text_position(self, result):
         """
@@ -398,8 +412,8 @@ class Automation:
                                                                                    self.hwnd)
                 # ImageUtils.show_ndarray(self.current_screenshot, 'after_current')
             else:
-                self.logger.error(f"当前没有current_screenshot,裁切失败")
-        if config.showScreenshot.value:
+                return None
+        if self.allow_debug_screenshots and config.showScreenshot.value:
             signalBus.showScreenshot.emit(self.current_screenshot)
         if find_type in ['image', 'text', 'image_threshold']:
             if find_type == 'image':
@@ -416,16 +430,18 @@ class Automation:
             raise ValueError(f"错误的类型{find_type}")
         return None
 
-    def click_element_with_pos(self, pos, action="move_click", offset=(0, 0), n=3):
+    @atoms
+    def click_element_with_pos(self, pos, action="move_click", offset=(0, 0), n=3, *, deadline=None):
         """
         根据左上和右下坐标确定点击位置并执行点击
         :param pos: （top_left,bottom_right） or (x,y)
         :param action: 执行的动作类型
         :param offset: x,y的偏移量
         :param n: 聚拢值，越大越聚拢
-        :return: None
+        :param deadline: 单调时钟截止时间，等待鼠标空闲也计时。
+        :return: 是否已发出操作
         """
-        if not pos:
+        if not pos or (deadline is not None and time.monotonic() >= deadline):
             return False
         if isinstance(pos[0], int):
             x, y = pos
@@ -441,8 +457,13 @@ class Automation:
             "mouse_click": self.mouse_click,
             "down": self.mouse_down,
             "move": self.move_to,
-            "move_click": self.move_click,
         }
+        options = {} if deadline is None else {"deadline": deadline}
+        if action == "verified_click":
+            options["confirmed_input"] = self._consume_capture()
+            action = "move_click"
+        if action == "move_click":
+            return self.move_click(click_x, click_y, **options) is not False
         if action in action_map:
             action_map[action](click_x, click_y)
             # print(f"点击{click_x},{click_y}")
@@ -450,12 +471,25 @@ class Automation:
             raise ValueError(f"未知的动作类型: {action}")
         return True
 
+    def _consume_capture(self):
+        stamp = getattr(self, "_input_at_capture", None)
+        if stamp is None or not raw_text_required.get():
+            raise ConfirmationInterrupted("没有有效的确认画面，已取消输入")
+        self._input_at_capture = None
+        return stamp
+
+    def verified_scroll(self, x, y, delta, *, deadline):
+        """滚轮与按钮一样，只允许用已核对的当前帧操作一次。"""
+        return self.mouse_scroll(x, y, delta, time_out=1.2, confirmed_input=self._consume_capture(),
+                                 deadline=deadline) is not False
+
     def click_element(self, target, find_type: str, threshold: float = 0.5, crop: tuple = (0, 0, 1, 1),
                       take_screenshot=False, include: bool = True, need_ocr: bool = True, extract: list = None,
                       action: str = 'move_click', offset: tuple = (0, 0), n: int = 3,
-                      match_method=cv2.TM_SQDIFF_NORMED, is_log=False):
+                      match_method=cv2.TM_SQDIFF_NORMED, is_log=False, deadline=None):
         """
         寻找目标位置，并在位置做出对应action
+        :param deadline: 可选的单调时钟截止时间，识别或等待鼠标空闲超时则放弃点击。
         :param is_log:
         :param match_method: 模版匹配方法（已废弃：目前使用特征匹配）
         :param n: 正态分布随机获取点的居中程度，越大越居中
@@ -474,9 +508,11 @@ class Automation:
         coordinates = self.find_element(target, find_type, threshold, crop, take_screenshot, include, need_ocr, extract,
                                         match_method, is_log)
         # print(f"{coordinates=}")
-        if coordinates:
+        if not coordinates or (deadline is not None and time.monotonic() >= deadline):
+            return False
+        if deadline is None:
             return self.click_element_with_pos(coordinates, action, offset, n)
-        return False
+        return self.click_element_with_pos(coordinates, action, offset, n, deadline=deadline)
 
     @atoms
     def find_target_near_source(self, target, source_pos, need_update_ocr: bool = True, crop=(0, 0, 1, 1), include=True,
@@ -518,17 +554,19 @@ class Automation:
 
     def stop(self):
         self.running = False
+        self.pause_event.set()
 
     def reset(self):
         self.running = True
+        self.resume()
 
     def pause(self):
-        self.pause = True
+        self.paused = True
         # 清除事件，线程会暂停
         self.pause_event.clear()
 
     def resume(self):
-        self.pause = False
+        self.paused = False
         # 设置事件，线程会继续
         self.pause_event.set()
 
@@ -540,7 +578,7 @@ class Automation:
         :return:
         """
         crop_image, _ = ImageUtils.crop_image(self.first_screenshot, crop, self.hwnd)
-        if config.showScreenshot.value:
+        if self.allow_debug_screenshots and config.showScreenshot.value:
             signalBus.showScreenshot.emit(crop_image)
         if is_resize:
             crop_image = ImageUtils.resize_image(crop_image, (self.scale_x, self.scale_y))

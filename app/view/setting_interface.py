@@ -2,33 +2,21 @@
 import os.path
 import subprocess
 import sys
-from functools import partial
 
-from PyQt5.QtCore import Qt, QUrl, QThread
+from PyQt5.QtCore import Qt, QUrl
 from PyQt5.QtGui import QDesktopServices, QFont
 from PyQt5.QtWidgets import QWidget, QLabel
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import InfoBar
 from qfluentwidgets import SettingCardGroup as CardGroup
 from qfluentwidgets import (SwitchSettingCard, PrimaryPushSettingCard, ScrollArea,
-                            ComboBoxSettingCard, ExpandLayout, setTheme, setFont, MessageBox, ProgressBar)
+                            ComboBoxSettingCard, ExpandLayout, setTheme, setFont, SettingCard)
 
 from ..common.config import config, isWin11
-from ..common.setting import FEEDBACK_URL, QQ
+from ..common.setting import AGREEMENT_URL, ISSUES_URL, REPO_URL, UPSTREAM_URL
 from ..common.signal_bus import signalBus
 from ..common.style_sheet import StyleSheet
 from ..common.utils import get_local_version
-from ..repackage.text_edit_card import TextEditCard
-
-
-class UpdatingThread(QThread):
-
-    def __init__(self, updater):
-        super().__init__()
-        self.updater = updater
-
-    def run(self):
-        self.updater.run()
 
 
 class SettingCardGroup(CardGroup):
@@ -47,10 +35,7 @@ class SettingInterface(ScrollArea):
         self.scrollWidget = QWidget()
         self.expandLayout = ExpandLayout(self.scrollWidget)
 
-        self.progressBar = ProgressBar(self)
-        self.progressBar.setVisible(False)
-
-        self.app_name = "SAA"
+        self.app_name = "SAA Daily"
         # 获取当前应用路径
         if getattr(sys, 'frozen', False):
             # 打包后的可执行文件
@@ -60,7 +45,7 @@ class SettingInterface(ScrollArea):
             self.app_path = sys.argv[0]
 
         # setting label
-        self.settingLabel = QLabel(self.tr("Settings"), self)
+        self.settingLabel = QLabel('设置', self)
 
         # personalization
         self.personalGroup = SettingCardGroup(
@@ -117,19 +102,15 @@ class SettingInterface(ScrollArea):
         # update software
         self.aboutSoftwareGroup = SettingCardGroup(
             self.tr("软件相关"), self.scrollWidget)
-        self.updateOnStartUpCard = SwitchSettingCard(
-            FIF.UPDATE,
-            self.tr('Check for updates when the application starts'),
-            '如果开启，每次游戏版本更新会自动更新对应活动刷体力的坐标和SAA提醒的链接',
-            configItem=config.checkUpdateAtStartUp,
-            parent=self.aboutSoftwareGroup
+        self.dailyCard = SettingCard(
+            FIF.CALENDAR, "日常模式", "跳过限时活动和凭证，不再请求上游活动配置。", self.aboutSoftwareGroup,
         )
         self.serverCard = ComboBoxSettingCard(
             config.server_interface,
             FIF.GAME,
             '游戏渠道选择',
             self.tr("请选择你所在的区服"),
-            texts=[self.tr('官服'), self.tr('b服'), self.tr('国际服')],
+            texts=['请选择', '官服', 'B服', '国际服'],
             parent=self.aboutSoftwareGroup
         )
         self.isLogCard = SwitchSettingCard(
@@ -156,7 +137,7 @@ class SettingInterface(ScrollArea):
         self.autoScaling = SwitchSettingCard(
             FIF.BACK_TO_WINDOW,
             self.tr('自动缩放比例'),
-            '默认开启，在启动SAA时如果发现游戏窗口比例不是16:9会自动缩放成1920*1080并贴在左上角',
+            '启动任务时，游戏画面比例不符合 16:9 则尝试调整至 1920 × 1080。日常结束后还原。',
             configItem=config.autoScaling,
             parent=self.aboutSoftwareGroup
         )
@@ -184,27 +165,21 @@ class SettingInterface(ScrollArea):
 
         # application
         self.aboutGroup = SettingCardGroup(self.tr('About'), self.scrollWidget)
-        self.proxyCard = TextEditCard(
-            config.update_proxies,
-            FIF.GLOBE,
-            '代理端口',
-            "如‘7890’",
-            '如果选择开代理则需要填入代理端口，不开代理则置空',
-            self.aboutGroup
-        )
-        self.feedbackCard = PrimaryPushSettingCard(
-            '前往B站',
-            FIF.FEEDBACK,
-            '提供反馈',
-            '唯一平台b站：芬妮舞狮，QQ群：' + QQ,
-            self.aboutGroup
+        self.agreementCard = PrimaryPushSettingCard(
+            "查看协议", FIF.INFO, "西山居游戏使用协议",
+            "未经许可使用自动化工具可能导致账号封停。", self.aboutGroup,
         )
         self.aboutCard = PrimaryPushSettingCard(
-            self.tr('Check update'),
-            "app/resource/images/logo.png",
-            self.tr('About'),
-            "本助手免费开源，当前版本：" + get_local_version(),
-            self.aboutGroup
+            "项目主页", "app/resource/images/logo.png", "SAA 日常维护版 " + get_local_version(),
+            "Kaga33 独立维护 · GPLv3 · 不提供担保。", self.aboutGroup,
+        )
+        self.feedbackCard = PrimaryPushSettingCard(
+            "问题反馈", FIF.CHAT, "反馈使用问题",
+            "请提供版本、分辨率和脱敏摘要，勿上传账号信息、配置或完整日志。", self.aboutGroup,
+        )
+        self.upstreamCard = PrimaryPushSettingCard(
+            "上游源码", FIF.HISTORY, "SnowbreakAutoAssistant",
+            "感谢 LaoZhuJackson 与上游贡献者。原仓库已归档。", self.aboutGroup,
         )
 
         self.__initWidget()
@@ -233,15 +208,13 @@ class SettingInterface(ScrollArea):
     def __initLayout(self):
         self.settingLabel.move(36, 50)
 
-        self.aboutCard.vBoxLayout.addWidget(self.progressBar)
-
         self.personalGroup.addSettingCard(self.micaCard)
         self.personalGroup.addSettingCard(self.themeCard)
         self.personalGroup.addSettingCard(self.enterCard)
         self.personalGroup.addSettingCard(self.zoomCard)
         # self.personalGroup.addSettingCard(self.languageCard)
 
-        self.aboutSoftwareGroup.addSettingCard(self.updateOnStartUpCard)
+        self.aboutSoftwareGroup.addSettingCard(self.dailyCard)
         self.aboutSoftwareGroup.addSettingCard(self.serverCard)
         self.aboutSoftwareGroup.addSettingCard(self.isLogCard)
         self.aboutSoftwareGroup.addSettingCard(self.showScreenshotCard)
@@ -251,9 +224,10 @@ class SettingInterface(ScrollArea):
         self.aboutSoftwareGroup.addSettingCard(self.autoBootStartup)
         self.aboutSoftwareGroup.addSettingCard(self.informMessage)
 
-        self.aboutGroup.addSettingCard(self.feedbackCard)
-        self.aboutGroup.addSettingCard(self.proxyCard)
+        self.aboutGroup.addSettingCard(self.agreementCard)
         self.aboutGroup.addSettingCard(self.aboutCard)
+        self.aboutGroup.addSettingCard(self.feedbackCard)
+        self.aboutGroup.addSettingCard(self.upstreamCard)
 
         # add setting card group to layout
         self.expandLayout.setSpacing(28)
@@ -280,13 +254,10 @@ class SettingInterface(ScrollArea):
         self.micaCard.checkedChanged.connect(signalBus.micaEnableChanged)
         self.autoBootStartup.checkedChanged.connect(self.set_windows_start)
 
-        # check update
-        self.aboutCard.clicked.connect(self.check_update)
-        # self.aboutCard.button.setEnabled(False)
-
-        # about
-        self.feedbackCard.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(FEEDBACK_URL)))
+        self.aboutCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(REPO_URL)))
+        self.feedbackCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ISSUES_URL)))
+        self.upstreamCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(UPSTREAM_URL)))
+        self.agreementCard.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(AGREEMENT_URL)))
 
     def set_windows_start(self, is_checked):
         if is_checked:
@@ -318,8 +289,7 @@ class SettingInterface(ScrollArea):
                 '/f'  # 强制创建（如果已存在则覆盖）
             ]
 
-            result = subprocess.run(task_command, shell=True, check=True,
-                                  capture_output=True, text=True)
+            subprocess.run(task_command, check=True, capture_output=True, text=True)
 
             InfoBar.success(
                 '添加自启成功',
@@ -349,8 +319,8 @@ class SettingInterface(ScrollArea):
         """Windows 禁用自启"""
         try:
             # 删除计划任务
-            result = subprocess.run(['schtasks', '/delete', '/tn', f"{self.app_name} 开机自启", '/f'],
-                                  shell=True, check=True, capture_output=True, text=True)
+            subprocess.run(['schtasks', '/delete', '/tn', f"{self.app_name} 开机自启", '/f'],
+                           check=True, capture_output=True, text=True)
 
             # 删除 cmd 文件
             app_dir = os.path.dirname(self.app_path)
@@ -388,41 +358,6 @@ class SettingInterface(ScrollArea):
                 f"{e}",
                 isClosable=True,
                 duration=2000,
-                parent=self
-            )
-
-    def check_update(self):
-        pass
-
-    def start_download(self, updater):
-        self.progressBar.setValue(0)
-        self.progressBar.setVisible(True)
-        self.updating_thread = UpdatingThread(updater)
-        signalBus.checkUpdateSig.connect(self.update_progress)
-        self.updating_thread.finished.connect(partial(self.update_finished, updater.download_file_path))
-        self.updating_thread.start()
-
-    def update_progress(self, value):
-        """ Update the progress bar """
-        self.progressBar.setValue(value)
-
-    def update_finished(self, zip_path):
-        """ Hide progress bar and show completion message """
-        self.progressBar.setVisible(False)
-        if os.path.exists(zip_path):
-            title = '更新完成'
-            content = f'压缩包已下载至{zip_path}，即将重启更新'
-            message_box = MessageBox(title, content, self.parent.window())
-            message_box.cancelButton.setVisible(False)
-            if message_box.exec():
-                subprocess.Popen([sys.executable, 'update.py', zip_path])
-                self.parent.close()
-        else:
-            InfoBar.error(
-                '更新下载失败',
-                f'请前往github/gitee自行下载release，或者去群{QQ}找最新文件下载',
-                isClosable=True,
-                duration=-1,
                 parent=self
             )
 

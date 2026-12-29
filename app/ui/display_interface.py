@@ -1,22 +1,19 @@
 import os
-import random
 
-from PyQt5.QtCore import Qt, QRectF
-from PyQt5.QtGui import QPixmap, QPainter, QPainterPath, QBrush
+from PyQt5.QtCore import QRectF, Qt
+from PyQt5.QtGui import QColor, QLinearGradient, QPainter, QPainterPath
 from PyQt5.QtWidgets import (
-    QWidget,
-    QVBoxLayout,
-    QLabel,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
+    QLabel,
+    QVBoxLayout,
+    QWidget,
 )
-from qfluentwidgets import ScrollArea, FluentIcon
+from qfluentwidgets import FluentIcon, ScrollArea
 
-from app.common.config import config
-from app.common.setting import REPO_URL, GITHUB_FEEDBACK_URL
+from app.common.setting import AGREEMENT_URL, ISSUES_URL, RELEASES_URL, REPO_URL
 from app.common.style_sheet import StyleSheet
 from app.common.utils import get_local_version
-
 from app.repackage.link_card import LinkCardView
 from app.repackage.samplecardview import SampleCardView
 
@@ -31,7 +28,7 @@ class BannerWidget(QWidget):
         self.vBoxLayout = QVBoxLayout(self)
         # 大标题
         self.galleryLabel = QLabel(
-            f'尘白自动化助手 {get_local_version()}\nSnowbreak Auto Assistant', self
+            f'SAA 日常维护版 {get_local_version()}\nSnowbreak Auto Assistant', self
         )
         self.galleryLabel.setStyleSheet(
             "color: #ECF9F8;font-size: 30px; font-weight: 600;"
@@ -46,11 +43,6 @@ class BannerWidget(QWidget):
         # 将阴影效果应用于小部件
         self.galleryLabel.setGraphicsEffect(shadow)
 
-        self.basedir = "app/resource/images/display"
-        random_number = random.randint(1, 9)
-        # banner_path = os.path.join(self.basedir, f"background_{random_number}.jpg")
-        banner_path = os.path.join(self.basedir, f"101.png")
-        self.banner = QPixmap(banner_path)
         # 超链接卡片
         self.linkCardView = LinkCardView(self)
         # 设置边界
@@ -69,48 +61,44 @@ class BannerWidget(QWidget):
 
         self.linkCardView.addCard(
             FluentIcon.GITHUB,
-            self.tr("GitHub地址"),
-            self.tr("你的星星\n就是我的动力|･ω･)"),
+            self.tr("项目主页"),
+            self.tr("Kaga33 维护的\n代码和使用说明"),
             REPO_URL,
         )
         self.linkCardView.addCard(
+            FluentIcon.FEEDBACK,
+            self.tr("问题反馈"),
+            self.tr("提交脱敏摘要\n请勿公开账号信息"),
+            ISSUES_URL,
+        )
+        self.linkCardView.addCard(
             FluentIcon.INFO,
-            self.tr("提出建议"),
-            self.tr("前往github\n在issue中提建议(´▽`)ﾉ "),
-            GITHUB_FEEDBACK_URL,
+            self.tr("游戏使用协议"),
+            self.tr("自动化操作有\n账号封停风险"),
+            AGREEMENT_URL,
         )
 
-    def paintEvent(self, e):
-        super().paintEvent(e)
+    def paintEvent(self, event):
+        # 原仓库的横幅和背景插画不随维护版分发。直接绘制，不依赖外部图片。
         painter = QPainter(self)
-        # 提示指示 QPainter 在缩放像素图（pixmap）时应该使用平滑的像素变换 | 开启了抗锯齿
-        painter.setRenderHints(QPainter.SmoothPixmapTransform | QPainter.Antialiasing)
-        # 指示不使用任何笔进行绘制，通常用于当你只想填充形状而不绘制它们的边界时
-        painter.setPen(Qt.NoPen)
-
-        path = QPainterPath()
-        # 表示使用交叉数法则，即从任意方向绘制一条线，与多边形相交的次数奇数时填充，偶数时不填充
-        path.setFillRule(Qt.WindingFill)
-        w, h = self.width(), 200
-        path.addRoundedRect(QRectF(0, 0, w, h), 10, 10)
-        path.addRect(QRectF(0, h - 50, 50, 50))
-        path.addRect(QRectF(w - 50, 0, 50, 50))
-        path.addRect(QRectF(w - 50, h - 50, 50, 50))
-        path = path.simplified()
-        # 计算图片的高度
-        try:
-            image_height = self.width() * self.banner.height() // self.banner.width()
-            pixmap = self.banner.scaled(
-                self.width(),
-                image_height,
-                aspectRatioMode=Qt.KeepAspectRatio,
-                transformMode=Qt.SmoothTransformation,
-            )
-        except ZeroDivisionError as e:
-            print(f"图片加载失败:{e}")
-            # logging.error(f"图片加载失败:{e}")
-        path.addRect(QRectF(0, h, w, self.height() - h))
-        painter.fillPath(path, QBrush(pixmap))
+        painter.setRenderHint(QPainter.Antialiasing)
+        width, height = self.width(), self.height()
+        bounds = QPainterPath()
+        bounds.addRoundedRect(QRectF(0, 0, width, height), 10, 10)
+        painter.setClipPath(bounds)
+        gradient = QLinearGradient(0, 0, width, height)
+        gradient.setColorAt(0, QColor("#102844"))
+        gradient.setColorAt(.58, QColor("#145368"))
+        gradient.setColorAt(1, QColor("#18877e"))
+        painter.fillRect(self.rect(), gradient)
+        for offset, alpha in ((90, 17), (0, 30)):
+            ridge = QPainterPath()
+            ridge.moveTo(0, height - 24 + offset)
+            for x, y in ((.32, .57), (.44, .69), (.71, .21), (.81, .39), (1, .1)):
+                ridge.lineTo(width * x, height * y + offset)
+            ridge.lineTo(width, height)
+            ridge.lineTo(0, height)
+            painter.fillPath(ridge, QColor(188, 250, 249, alpha))
 
 
 class DisplayInterface(ScrollArea):
@@ -155,7 +143,7 @@ class DisplayInterface(ScrollArea):
         quick_jump.addSampleCard(
             icon=os.path.join(self.basedir, "play.svg"),
             title="功能界面",
-            content=self.tr("简单设置后一键种草！"),
+            content=self.tr("配置并执行日常任务"),
             routeKey="Home-Interface",
             index=0,
         )
@@ -169,9 +157,9 @@ class DisplayInterface(ScrollArea):
         )
         quick_jump.addSampleCard_URL(
             icon=os.path.join(self.basedir, "electronics.svg"),
-            title="实现后台操作",
-            content=self.tr("让电脑不再跟你抢键鼠"),
-            url="https://www.bilibili.com/read/cv24286313/",
+            title="下载新版",
+            content=self.tr("打开维护版发布页"),
+            url=RELEASES_URL,
         )
 
         self.vBoxLayout.addWidget(quick_jump)

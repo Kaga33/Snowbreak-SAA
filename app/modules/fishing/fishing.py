@@ -4,9 +4,9 @@ from datetime import datetime
 
 import cv2
 import numpy as np
-from fuzzywuzzy import process
 
 from app.common.config import config
+from app.modules.fishing.key_match import match_key
 from app.common.signal_bus import signalBus
 from app.common.utils import count_color_blocks
 from app.modules.automation.timer import Timer
@@ -268,7 +268,10 @@ class FishingModule:
         key_list = config.fish_key_list.value
         try:
             text = text_results[0][0]
-            best_match = process.extractOne(text, key_list)
+            best_match = match_key(text, key_list)
+            if best_match is None:
+                self.logger.error("未识别出按键文字，请手动设置")
+                return False
             self.logger.info(f"钓鱼按键识别最佳匹配为：{best_match}")
             key = best_match[0]
             self.press_key = key

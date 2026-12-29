@@ -1,20 +1,22 @@
 import ctypes
 import string
 import time
+from contextlib import contextmanager
 from ctypes import windll
 
 import win32api
 import win32con
 import win32gui  # 不能删
 
+from app.common.confirmation import ConfirmationInterrupted
 from app.common.logger import logger
-
 
 # from pynput import mouse
 
 
 class Input:
-    def __init__(self, hwnd, logger):
+    def __init__(self, hwnd, logger, check_running=None):
+        self.check_running = check_running
         self.logger = logger
         self.hwnd = hwnd
         # https://docs.microsoft.com/zh/windows/win32/inputdev/virtual-key-codes
@@ -159,58 +161,71 @@ class Input:
             return True  # 鼠标有活动
         return False  # 鼠标没有活动
 
-    def move_click(self, x: int, y: int, mouse_key='left', press_time: float = 0.04, time_out: float = 10):
-        """
-        检测是否正在用鼠标，用户不使用鼠标时快速移动到x，y后点击再返回原位置，主要用于主界面有光标等地方，允许指定鼠标按键，运行设定按下时间
-        假后台：能穿透窗口直接点到对应句柄的窗口，但是会抢一瞬间的鼠标
-        :param mouse_key: 鼠标按键：left,right,middle,x(侧键)
-        :param x: 横坐标
-        :param y: 纵坐标
-        :param press_time: 按下时长（越长越稳定）
-        :param time_out: 等待按下的超时时间
-        :return:
-        """
-        if isinstance(x, float):
-            x = int(x)
-        if isinstance(y, float):
-            y = int(y)
+    @staticmethod
+    def last_input():
+        return win32api.GetLastInputInfo()
 
-        last_position = win32api.GetCursorPos()  # 获取初始鼠标位置
-        start_time = time.time()
-        try:
-            while time.time() - start_time < time_out:
-                if not self.is_mouse_in_use(last_position):
-                    current_pos = win32api.GetCursorPos()
-                    self.activate()
-                    win32api.SetCursorPos((x, y))
-                    self.mouse_down(x, y, mouse_key)
-                    time.sleep(press_time)
-                    self.mouse_up(x, y, mouse_key)
-                    time.sleep(0.05)
-                    win32api.SetCursorPos(current_pos)
-                    self.logger.debug(f"鼠标移动后点击({x}, {y})")
-                    break
-                else:
-                    # self.logger.debug("鼠标正在使用，等待...")
-                    last_position = win32api.GetCursorPos()
-            if time.time() - start_time > time_out:
-                raise RuntimeError("等待点击超时")
-        except Exception as e:
-            # print(traceback.format_exc())
-            self.logger.error(f"鼠标移动点击({x}, {y})出错：{repr(e)}")
+    @contextmanager
+    def _cursor_at(self, x, y, time_out, *, confirmed_input=None, deadline=None):
+        """任务截止时让调用方跳过点击。鼠标本身长时间忙碌仍按原逻辑报错。"""
+        wait_until = time.monotonic() + time_out
+        if deadline is not None:
+            wait_until = min(wait_until, deadline)
+        while time.monotonic() < wait_until:
+            last_position = win32api.GetCursorPos()
+            busy = self.is_mouse_in_use(last_position)
+            if self.check_running:
+                self.check_running()
+            if confirmed_input is not None and (busy or confirmed_input != self.last_input()):
+                raise ConfirmationInterrupted("确认期间检测到键鼠活动，已取消点击")
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if busy:
+                continue
+            if not win32gui.IsWindow(self.hwnd) or win32gui.IsIconic(self.hwnd):
+                raise RuntimeError("游戏窗口不可用，取消输入")
+            current_pos = win32api.GetCursorPos()
+            screen_pos = win32gui.ClientToScreen(self.hwnd, (int(x), int(y)))
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            self.activate()
+            win32api.SetCursorPos(screen_pos)
+            try:
+                yield screen_pos
+            finally:
+                win32api.SetCursorPos(current_pos)
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            yield None
+            return
+        raise TimeoutError("等待鼠标空闲超时，取消输入")
+
+    def move_click(self, x: int, y: int, mouse_key='left', press_time: float = 0.04, time_out: float = 10,
+                   *, confirmed_input=None, deadline=None):
+        x, y = int(x), int(y)
+        with self._cursor_at(x, y, time_out, confirmed_input=confirmed_input, deadline=deadline) as position:
+            if self.check_running:
+                self.check_running()
+            # 暂停或定位光标也会耗时。按下后即使超时，仍须在 finally 中释放。
+            if position is None or (deadline is not None and time.monotonic() >= deadline):
+                return False
+            self.mouse_down(x, y, mouse_key)
+            try:
+                time.sleep(press_time)
+            finally:
+                self.mouse_up(x, y, mouse_key)
+            time.sleep(0.05)
+        self.logger.debug("鼠标移动后点击(%d, %d)", x, y)
 
     def mouse_click(self, x: int, y: int, mouse_key='left', press_time: float = 0.002):
         """真后台：不抢鼠标，后台按键点击，主要用于无光标时，默认左键"""
+        self.activate()
+        self.mouse_down(x, y, mouse_key)
         try:
-            self.activate()
-            # win32api.SetCursorPos((x, y))
-            self.mouse_down(x, y, mouse_key)
             time.sleep(press_time)
+        finally:
             self.mouse_up(x, y, mouse_key)
-            self.logger.debug(f"鼠标移动后点击({x}, {y})")
-        except Exception as e:
-            # print(traceback.format_exc())
-            self.logger.error(f"鼠标移动点击({x}, {y})出错：{repr(e)}")
+        self.logger.debug("鼠标点击(%d, %d)", x, y)
 
     def move_to(self, x: int, y: int):
         """
@@ -232,40 +247,27 @@ class Input:
         """鼠标移动到（x,y）后松开key键,默认左键"""
         pass
 
-    def mouse_scroll(self, x: int, y: int, delta: int = 120, time_out: float = 10.):
-        """
-        假后台：在坐标(x, y)滚动鼠标滚轮一次
-        :param delta: 为正向上滚动，为负向下滚动
-        :param x:
-        :param y:
-        :param time_out: 超时时间
-        :return:
-        """
-        wparam = delta << 16
-        message = self.WmCode['mouse_wheel']
-        lparam = y << 16 | x
-
-        last_position = win32api.GetCursorPos()  # 获取初始鼠标位置
-        start_time = time.time()
-        try:
-            while time.time() - start_time < time_out:
-                if not self.is_mouse_in_use(last_position):
-                    current_pos = win32api.GetCursorPos()
-                    self.activate()
-                    win32api.SetCursorPos((x, y))
-                    # 滚一次
-                    win32gui.PostMessage(self.hwnd, message, wparam, lparam)
-                    win32api.SetCursorPos(current_pos)
-                    self.logger.debug(f"鼠标移动至({x},{y})滚动滚轮 {delta}")
-                    break
-                else:
-                    # self.logger.debug("鼠标正在使用，等待...")
-                    last_position = win32api.GetCursorPos()
-            if time.time() - start_time > time_out:
-                raise RuntimeError("等待滚动滚轮超时")
-        except Exception as e:
-            # print(traceback.format_exc())
-            self.logger.error(f"鼠标移动({x}, {y})后滚动出错：{repr(e)}")
+    def mouse_scroll(self, x: int, y: int, delta: int = 120, time_out: float = 10.,
+                     *, confirmed_input=None, deadline=None):
+        with self._cursor_at(x, y, time_out, confirmed_input=confirmed_input, deadline=deadline) as position:
+            if position is None:
+                return False
+            screen_x, screen_y = position
+            # WM_MOUSEWHEEL 使用屏幕坐标。
+            lparam = ((screen_y & 0xffff) << 16) | (screen_x & 0xffff)
+            # wParam 高 16 位按有符号数解读。长列表回首屏时拆分，防止滚动方向反转。
+            # 每个完整分段保持为 WHEEL_DELTA 的整数倍。
+            limit = (0x7fff // 120) * 120
+            remaining = delta
+            while remaining:
+                if self.check_running:
+                    self.check_running()
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False
+                part = max(-limit, min(limit, remaining))
+                win32gui.PostMessage(self.hwnd, self.WmCode['mouse_wheel'], part << 16, lparam)
+                remaining -= part
+        self.logger.debug("鼠标移动至(%d, %d)滚动滚轮 %d", x, y, delta)
 
     def press_key(self, key, press_time=0.2):
         """
@@ -274,14 +276,11 @@ class Input:
         :param press_time: 按下时长
         :return:
         """
+        self.key_down(key)
         try:
-            self.key_down(key)
             time.sleep(press_time)
+        finally:
             self.key_up(key)
-            # self.logger.debug(f"键盘按下{key}")
-        except Exception as e:
-            # print(traceback.format_exc())
-            self.logger.error(f"键盘模拟{key}出错：{repr(e)}")
 
     def key_down(self, key):
         """

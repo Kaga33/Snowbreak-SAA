@@ -1,307 +1,654 @@
-import copy
 import os
-import re
 import subprocess
 import sys
-import traceback
-from datetime import datetime
+import time
 from functools import partial
-from typing import Dict, Any
+from threading import Event
 
 import win32con
 import win32gui
-from PyQt5.QtCore import QThread, pyqtSignal, Qt, QTimer
-from PyQt5.QtWidgets import QFrame, QWidget, QTreeWidgetItemIterator, QFileDialog
-from qfluentwidgets import FluentIcon as FIF, InfoBar, InfoBarPosition, CheckBox, ComboBox, ToolButton, LineEdit, \
-    BodyLabel, ProgressBar, FlyoutView, Flyout
-from win11toast import toast
+from PyQt5.QtCore import QSignalBlocker, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtWidgets import QCheckBox, QFileDialog, QFrame
+from qfluentwidgets import (
+    BodyLabel,
+    ComboBox,
+    Flyout,
+    FlyoutView,
+    HyperlinkButton,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    MessageBox,
+)
 
 from app.common.config import config
-from app.common.data_models import Coordinates, UpdateData, RedeemCode, ApiData, ApiResponse, parse_config_update_data
-from app.common.logger import original_stdout, original_stderr, logger
-from app.common.signal_bus import signalBus
-from app.common.style_sheet import StyleSheet
-from app.common.utils import get_all_children, get_date_from_api, get_gitee_text, get_start_arguments, \
-    is_exist_snowbreak, get_cloudflare_data, get_local_version, resolve_game_exe
+from app.common.confirmation import ConfirmationInterrupted
+from app.common.daily_report import REPORT_PATH, RunReport
+from app.common.logger import logger, original_stderr, original_stdout
+from app.common.operatives import BY_CODE, SLOT_KEYS, ordered_codes, playable_codes
+from app.common.utils import get_start_arguments, is_exist_snowbreak, resolve_game_exe
+from app.common.window_status import CaptureError, WindowStatus
 from app.modules.base_task.base_task import BaseTask
 from app.modules.chasm.chasm import ChasmModule
-from app.modules.collect_supplies.collect_supplies import CollectSuppliesModule
+from app.modules.collect_supplies.collect_supplies import (
+    CollectSuppliesModule,
+    FreeSuppliesModule,
+    normalize_codes,
+)
 from app.modules.enter_game.enter_game import EnterGameModule
 from app.modules.get_reward.get_reward import GetRewardModule
-from app.modules.ocr import ocr
 from app.modules.person.person import PersonModule
-from app.modules.shopping.shopping import ShoppingModule
-from app.modules.use_power.use_power import UsePowerModule
+from app.modules.shopping.shopping import (
+    ShoppingModule,
+    has_selected_goods,
+    shop_skip_reason,
+)
+from app.modules.use_power.use_power import UsePowerModule, power_skip_reason
 from app.repackage.custom_message_box import CustomMessageBox
-from app.repackage.tree import TreeFrame_person, TreeFrame_weapon
+from app.ui.daily_widgets import ShopNumber
 from app.ui.home_interface import Ui_home
+from app.ui.window_probe import WindowProbe
 from app.view.base_interface import BaseInterface
+from app.view.task_tab_check import TaskTabDialog
+
+# 任务顺序明确，不依赖 Qt 控件的创建顺序或控件名中的数字。
+DAILY_TASKS = (
+    ("CheckBox_entry_1", "自动登录", EnterGameModule),
+    ("CheckBox_stamina_2", "领取物资", CollectSuppliesModule),
+    ("CheckBox_shop_3", "商店购买", ShoppingModule),
+    ("CheckBox_use_power_4", "常规后勤", UsePowerModule),
+    ("CheckBox_person_5", "角色碎片", PersonModule),
+    ("CheckBox_chasm_6", "精神拟境", ChasmModule),
+    ("CheckBox_reward_7", "任务奖励", GetRewardModule),
+)
+GAME_START_TIMEOUT = 120
+FREE_TASKS = (
+    ("CheckBox_stamina_2", "领取物资", FreeSuppliesModule),
+    ("CheckBox_reward_7", "任务奖励", GetRewardModule),
+)
+FREE_KEYS = frozenset(key for key, _, _ in FREE_TASKS)
 
 
-class CloudflareUpdateThread(QThread):
-    """异步获取Cloudflare数据的线程"""
-    update_finished = pyqtSignal(dict)  # 成功获取数据
-    update_failed = pyqtSignal(str)  # 获取失败
-
-    def run(self):
-        try:
-            data = get_cloudflare_data()
-            if 'error' in data:
-                self.update_failed.emit(data["error"])
-            else:
-                self.update_finished.emit(data)
-        except Exception as e:
-            self.update_failed.emit(f"网络请求异常: {str(e)}")
+def daily_queue(selected, log, *, collect_only=False, report=None):
+    """纯领取只从独立清单构建，任何旧设置和勾选都不能加入其他操作。"""
+    tasks = []
+    for key, name, module in (FREE_TASKS if collect_only else DAILY_TASKS):
+        if not collect_only and key not in selected:
+            continue
+        reason = ""
+        if module is UsePowerModule:
+            reason = power_skip_reason()
+        elif module is ShoppingModule:
+            reason = shop_skip_reason() if has_selected_goods() else "未勾选具体商品，已跳过商店"
+        elif module is PersonModule:
+            section = config.toDict().get("home_interface_person")
+            if not playable_codes(section):
+                reason = "未选择有效角色，已跳过角色碎片"
+            elif len(playable_codes(section)) != len(ordered_codes(section)):
+                log.warning("未收录的旧角色代号将跳过，请在角色碎片中重新选择")
+        elif module is ChasmModule and not ChasmModule.is_in_time_range():
+            reason = "按本机时间拟境未开放，已跳过"
+        if reason:
+            (log.warning if module is UsePowerModule else log.info)(reason)
+            if report is not None:
+                report.record(name, "已跳过", reason)
+        else:
+            tasks.append((name, module))
+    return tasks
 
 
 class StartThread(QThread, BaseTask):
-    is_running_signal = pyqtSignal(str)
-    stop_signal = pyqtSignal()  # 添加停止信号
+    progress = pyqtSignal(str, str)
 
-    def __init__(self, checkbox_dic):
+    def __init__(self, tasks, report=None):
         super().__init__()
-        self.checkbox_dic = checkbox_dic
-        self._is_running = True
-        self.name_list_zh = ['自动登录', '领取物资', '商店购买', '刷体力', '人物碎片', '精神拟境', '领取奖励']
+        self.tasks = tasks
+        self.report = report or RunReport(
+            (name for name, _ in tasks), any(module is FreeSuppliesModule for _, module in tasks)
+        )
+        self.cancelled = Event()
+        self.outcome = "failed"
+
+    def stop(self):
+        self.cancelled.set()
+        if self.auto is not None:
+            self.auto.stop()
 
     def run(self):
-        self.is_running_signal.emit('start')
-        normal_stop_flag = True
+        reason = ""
+        current = None
         try:
-            for key, value in self.checkbox_dic.items():
-                if value:
-                    index = int(re.search(r'\d+', key).group()) - 1
-                    self.logger.info(f"当前任务：{self.name_list_zh[index]}")
-                    if not self.init_auto('game'):
-                        normal_stop_flag = False
+            if not self.tasks or self.cancelled.is_set():
+                return
+            if not self.init_auto("game"):
+                self.outcome = "no_auto"
+                if self.connection_failure:
+                    reason = str(CaptureError(self.connection_failure))
+                    for row in self.report.rows:
+                        if row.state == "等待执行":
+                            self.report.record(row.name, "未执行", self.connection_failure.title)
+                return
+            failed = []
+            completed = 0
+            for name, module in self.tasks:
+                if self.cancelled.is_set():
+                    return
+                self.report.begin(name)
+                self.progress.emit(name, "执行中")
+                self.logger.info("当前任务：%s", name)
+                current = module(self.auto, self.logger)
+                result = current.run()
+                if self.cancelled.is_set():
+                    return
+                state = "已完成" if result is True else "未完成" if result is False else "已跳过"
+                self.report.record(name, state, getattr(current, "report_detail", ""))
+                current = None
+                self.progress.emit(name, state)
+                if result is False:
+                    failed.append(name)
+                    if module is GetRewardModule:
+                        # 领奖是最后一项。保留失败现场，避免对未确认的画面继续发送返回键。
+                        reason = "任务奖励未完成，已停止操作，请核对当前页面"
                         break
-                    self.auto.reset()
-                    if index == 0:
-                        module = EnterGameModule(self.auto, self.logger)
-                        module.run()
-                    elif index == 1:
-                        module = CollectSuppliesModule(self.auto, self.logger)
-                        module.run()
-                    elif index == 2:
-                        module = ShoppingModule(self.auto, self.logger)
-                        module.run()
-                    elif index == 3:
-                        module = UsePowerModule(self.auto, self.logger)
-                        module.run()
-                    elif index == 4:
-                        module = PersonModule(self.auto, self.logger)
-                        module.run()
-                    elif index == 5:
-                        module = ChasmModule(self.auto, self.logger)
-                        module.run()
-                    elif index == 6:
-                        module = GetRewardModule(self.auto, self.logger)
-                        module.run()
-                else:
-                    # 如果value为false则进行下一个任务的判断
-                    continue
-            # 体力通知
-            if config.inform_message.value or '--toast-only' in sys.argv:
-                def empty_func(args):
-                    pass
-
-                full_time = self.auto.calculate_power_time()
-                if full_time:
-                    content = f'体力将在 {full_time} 完全恢复'
-                else:
-                    content = f"体力计算出错"
-                toast(
-                    '已完成勾选任务', content, on_dismissed=empty_func,
-                    icon=os.path.abspath("app/resource/images/logo.ico"),
-                )
-        except Exception as e:
-            ocr.stop_ocr()
-            self.logger.warn(e)
-            # traceback.print_exc()
+                    if module is EnterGameModule or self.report.collect_only:
+                        reason = f"{name}未完成，已停止后续任务"
+                        break
+                    # 只有再次确认主页，才允许继续其他任务。恢复失败会抛出异常并停止。
+                    reason = "无法确认已返回主页，停止后续任务"
+                    if not self.auto.back_to_home():
+                        self.logger.error(reason)
+                        break
+                    reason = ""
+                elif result is True:
+                    completed += 1
+            if failed:
+                reason = reason or f"{'、'.join(failed)}未完成，已取消结束后的自动操作"
+                self.logger.warning("未完成：%s。已取消结束后的自动操作。", "、".join(failed))
+                return
+            if not completed:
+                self.logger.info("所选任务均已跳过")
+                self.outcome = "skipped"
+                return
+            self.outcome = "end"
+            self.logger.info("日常流程结束，已执行 %d 项", completed)
+            if not self.report.collect_only and (config.inform_message.value or '--toast-only' in sys.argv):
+                self.notify_power()
+        except CaptureError as exc:
+            if not self.cancelled.is_set():
+                self.outcome = "failed"
+                self.connection_failure = exc.status
+                reason = str(exc)
+                if current is not None:
+                    # 已提交的购买、用药和速战进度要留给玩家核对。取帧错误同时显示在报告顶部。
+                    detail = getattr(current, "report_detail", "")
+                    if not isinstance(current, ShoppingModule):
+                        detail = f"{exc.status.title} · {detail}" if detail else exc.status.title
+                    self.report.record(name, "未完成", detail)
+                for row in self.report.rows:
+                    if row.state == "等待执行":
+                        self.report.record(row.name, "未执行", "前序任务无法读取画面，已停止")
+                self.logger.error("无法继续日常，已停止输入并取消结束动作")
+        except ConfirmationInterrupted:
+            if not self.cancelled.is_set():
+                self.outcome = "failed"
+                reason = "确认中断，已停止输入。请核对游戏画面，运行时暂时不要操作键鼠"
+                if current is not None:
+                    self.report.record(name, "未完成", getattr(current, "report_detail", "") or reason)
+                self.logger.warning(reason)
+        except Exception:
+            if not self.cancelled.is_set():
+                self.outcome = "failed"
+                if current is not None:
+                    self.report.record(name, "未完成", getattr(current, "report_detail", ""))
+                reason = reason or "操作中断，请查看运行日志"
+                self.logger.exception("日常任务中断，已取消结束后的自动操作")
         finally:
-            # 运行完成
-            if normal_stop_flag:
-                self.is_running_signal.emit('end')
-            else:
-                # 未成功创建auto，没开游戏或屏幕比例不对
-                self.is_running_signal.emit('no_auto')
+            if self.cancelled.is_set():
+                self.outcome = "stopped"
+                if isinstance(current, (ShoppingModule, UsePowerModule, PersonModule)) and current.report_detail:
+                    # 可能已经消耗资源，停止时仍保留已知的进度，避免盲目重试。
+                    self.report.record(name, "已停止", current.report_detail)
+                reason = ""
+                self.logger.info("日常任务已停止")
+            self.report.finish(self.outcome, reason)
 
-
-def select_all(widget):
-    # 遍历 widget 的所有子控件
-    for checkbox in widget.findChildren(CheckBox):
-        checkbox.setChecked(True)
-
-
-def no_select(widget):
-    # 遍历 widget 的所有子控件
-    for checkbox in widget.findChildren(CheckBox):
-        checkbox.setChecked(False)
+    def notify_power(self):
+        try:
+            full_time = self.auto.calculate_power_time()
+            if full_time and not self.cancelled.is_set():
+                # 通知不应阻塞任务线程，尤其不能让用户等待通知消失才能停止。
+                from win11toast import notify
+                notify("日常流程结束", f"体力将在 {full_time} 完全恢复",
+                       icon=os.path.abspath("app/resource/images/logo.ico"))
+        except Exception as exc:  # noqa: BLE001  系统通知失败不能改变任务结果
+            if not self.cancelled.is_set():
+                self.logger.warning("未能发送体力通知：%s", exc)
 
 
 class Home(QFrame, Ui_home, BaseInterface):
+    risk: BodyLabel
+    agreement: HyperlinkButton
+
     def __init__(self, text: str, parent=None):
         super().__init__()
-        self.setting_name_list = ['登录', '物资', '商店', '体力', '碎片']
-        self.person_dic = {
-            "人物碎片": "item_person_0",
-            "肴": "item_person_1",
-            "安卡希雅": "item_person_2",
-            "里芙": "item_person_3",
-            "辰星": "item_person_4",
-            "茉莉安": "item_person_5",
-            "芬妮": "item_person_6",
-            "芙提雅": "item_person_7",
-            "瑟瑞斯": "item_person_8",
-            "琴诺": "item_person_9",
-            "猫汐尔": "item_person_10",
-            "晴": "item_person_11",
-            "恩雅": "item_person_12",
-            "妮塔": "item_person_13",
-        }
-        self.weapon_dic = {
-            "武器": "item_weapon_0",
-            "彩虹打火机": "item_weapon_1",
-            "草莓蛋糕": "item_weapon_2",
-            "深海呼唤": "item_weapon_3",
-        }
-
-        self.setupUi(self)
         self.setObjectName(text.replace(' ', '-'))
         self.parent = parent
-
         self.is_running = False
-        self.select_person = TreeFrame_person(parent=self.ScrollArea, enableCheck=True)
-        self.select_weapon = TreeFrame_weapon(parent=self.ScrollArea, enableCheck=True)
-
         self.game_hwnd = None
-
-        self._initWidget()
-        self._connect_to_slot()
-        self.redirectOutput(self.textBrowser_log)
-
-        self.check_game_window_timer = QTimer()
-        self.check_game_window_timer.timeout.connect(self.check_game_open)
-        self.checkbox_dic = None
-
-        # self.get_tips()
-        if config.checkUpdateAtStartUp.value:
-            # self.update_online()
-            self.update_online_cloudflare()
-
-    def _initWidget(self):
-        for tool_button in self.SimpleCardWidget_option.findChildren(ToolButton):
-            tool_button.setIcon(FIF.SETTING)
-
-        # 设置combobox选项
-        after_use_items = ['无动作', '退出游戏和代理', '退出代理', '退出游戏']
-        power_day_items = ['1', '2', '3', '4', '5', '6']
-        power_usage_items = ['活动材料本', '刷常规后勤']
-        self.ComboBox_after_use.addItems(after_use_items)
-        self.ComboBox_power_day.addItems(power_day_items)
-        self.ComboBox_power_usage.addItems(power_usage_items)
-        self.LineEdit_c1.setPlaceholderText("未输入")
-        self.LineEdit_c2.setPlaceholderText("未输入")
-        self.LineEdit_c3.setPlaceholderText("未输入")
-        self.LineEdit_c4.setPlaceholderText("未输入")
-
-        self.BodyLabel_enter_tip.setText(
-            "### 提示\n* 去设置里选择你的区服\n* 建议勾选“自动打开游戏”，勾选后根据上方教程选择好对应的路径\n* 点击“开始”按钮会自动打开游戏")
-        self.BodyLabel_person_tip.setText(
-            "### 提示\n* 输入代号而非全名，比如想要刷“凯茜娅-朝翼”，就输入“朝翼”")
-        self.BodyLabel_collect_supplies.setText(
-            "### 提示\n* 勾选“领取兑换码”会自动拉取在线兑换码进行兑换\n* 在线兑换码由开发者维护，更新不一定及时\n* 导入txt文本文件可以批量使用用户兑换码，txt需要一行一个兑换码")
-        self.PopUpAniStackedWidget.setCurrentIndex(0)
-        self.TitleLabel_setting.setText("设置-" + self.setting_name_list[self.PopUpAniStackedWidget.currentIndex()])
-        self.PushButton_start.setShortcut("F1")
-        self.PushButton_start.setToolTip("快捷键：F1")
-
-        self.gridLayout.addWidget(self.select_person, 1, 0)
-        self.gridLayout.addWidget(self.select_weapon, 2, 0)
-
+        self.start_thread = None
+        self.waiting_tasks = None
+        self.shop_layout_key = None
+        self.collect_only = config.collect_only.value is True
+        self._save_failed = False
+        self.pending_report = None
+        self.window_probe = WindowProbe(self)
+        self.tab_dialog = None
+        self.report_path = REPORT_PATH if parent is not None and not getattr(parent, "self_check", False) else None
+        self.setupUi(DAILY_TASKS)
+        if self.report_path is not None:
+            self.report_view.set_report(RunReport.load([name for _, name, _ in DAILY_TASKS], self.report_path))
         self._load_config()
-        # 和其他控件有相关状态判断的，要放在load_config后
-        self.ComboBox_power_day.setEnabled(self.CheckBox_is_use_power.isChecked())
-        self.PushButton_select_directory.setEnabled(self.CheckBox_open_game_directly.isChecked())
+        self._connect_to_slot()
+        self.check_game_window_timer = QTimer(self)
+        self.check_game_window_timer.timeout.connect(self.check_game_open)
+        self.schedule_timer = QTimer(self)
+        self.schedule_timer.timeout.connect(self.refresh_schedule)
+        self.schedule_timer.start(60_000)
+        self.redirectOutput(self.textBrowser_log)
+        # 仅打开设置，不勾选或执行任何任务。
+        self.pages.setCurrentIndex(next((i for i, task in enumerate(self.rows) if task.check.isChecked()), 4))
+        self._apply_mode()
+        self._fit_workspace()
 
-        StyleSheet.HOME_INTERFACE.apply(self)
-        # 使背景透明，适应主题
-        self.ScrollArea.enableTransparentBackground()
-        self.ScrollArea_tips.enableTransparentBackground()
+    def _load_config(self):
+        for name, widget in self.controls.items():
+            value = getattr(config, name).value
+            with QSignalBlocker(widget):
+                if isinstance(widget, QCheckBox):
+                    widget.setChecked(value is True)
+                elif isinstance(widget, ComboBox):
+                    widget.setCurrentIndex(value)
+                elif isinstance(widget, ShopNumber):
+                    widget.setValue(value)
+                elif isinstance(widget, LineEdit):
+                    widget.setText(value if isinstance(value, str) and value != "./" else "")
+        self.picker.filter()
+        self._set_server(config.server_interface.value)
+        self.textBrowser_import_codes.setPlainText("\n".join(normalize_codes(config.import_codes.value)))
 
     def _connect_to_slot(self):
         self.PushButton_start.clicked.connect(self.on_start_button_click)
+        self.check_window.clicked.connect(self.check_capture)
+        for button in (self.check_tabs, self.pure_check_tabs):
+            button.setToolTip("打开检查说明。手动开始后仅切换日常和定期标签，不领取奖励")
+            button.clicked.connect(self.open_tab_check)
+        self.window_probe.completed.connect(self.show_capture_result)
         self.PrimaryPushButton_path_tutorial.clicked.connect(self.on_path_tutorial_click)
-        self.PushButton_select_all.clicked.connect(lambda: select_all(self.SimpleCardWidget_option))
-        self.PushButton_no_select.clicked.connect(lambda: no_select(self.SimpleCardWidget_option))
+        self.PushButton_select_all.clicked.connect(lambda: self._check_tasks(True))
+        self.PushButton_no_select.clicked.connect(lambda: self._check_tasks(False))
         self.PushButton_select_directory.clicked.connect(self.on_select_directory_click)
         self.PrimaryPushButton_import_codes.clicked.connect(self.on_import_codes_click)
         self.PushButton_reset_codes.clicked.connect(self.on_reset_codes_click)
+        self.picker.selectionChanged.connect(self.save_characters)
+        self.server.currentIndexChanged.connect(self.change_server)
+        self.pure_server.currentIndexChanged.connect(self.change_server)
+        self.banner.mode_group.idClicked.connect(self.switch_mode)
+        config.server_interface.valueChanged.connect(self._set_server)
+        for widget in self.controls.values():
+            if isinstance(widget, QCheckBox):
+                widget.toggled.connect(partial(self.save_changed, widget))
+            elif isinstance(widget, ComboBox):
+                widget.currentIndexChanged.connect(partial(self.save_changed, widget))
+            elif isinstance(widget, ShopNumber):
+                widget.editingFinished.connect(self._commit_limits)
+                widget.textChanged.connect(self.show_shop_group)
 
-        self.ToolButton_entry.clicked.connect(lambda: self.set_current_index(0))
-        self.ToolButton_collect.clicked.connect(lambda: self.set_current_index(1))
-        self.ToolButton_shop.clicked.connect(lambda: self.set_current_index(2))
-        self.ToolButton_use_power.clicked.connect(lambda: self.set_current_index(3))
-        self.ToolButton_person.clicked.connect(lambda: self.set_current_index(4))
+    def _set_server(self, value):
+        interrupted = self.window_probe.running
+        if interrupted:
+            self.window_probe.cancel()
+            self._set_checking(False)
+        for widget in (self.server, self.pure_server):
+            with QSignalBlocker(widget):
+                widget.setCurrentIndex(value + 1)
+        self._refresh_login()
+        self._refresh_banner()
+        if interrupted:
+            self.banner.set_state("渠道已更新，请重新检查窗口")
 
-        self.CheckBox_open_game_directly.stateChanged.connect(self.change_auto_open)
+    def change_server(self, index):
+        self._save({"server_interface": index - 1})
 
-        signalBus.sendHwnd.connect(self.set_hwnd)
+    def switch_mode(self, index):
+        if not self.is_running:
+            self._save({"collect_only": index == 1})
+            self._apply_mode()
 
-        self._connect_to_save_changed()
+    def _apply_mode(self):
+        self.collect_only = pure = config.collect_only.value is True
+        self.banner.mode_group.button(int(pure)).setChecked(True)
+        self.fixed_plan.setVisible(pure)
+        self.PushButton_select_all.setVisible(not pure)
+        self.PushButton_no_select.setVisible(not pure)
+        for task in self.rows:
+            key = task.check.objectName()
+            included = key in FREE_KEYS if pure else getattr(config, key).value is True
+            with QSignalBlocker(task.check):
+                task.check.setChecked(included)
+            task.fixed = pure
+            task.excluded = pure and not included
+            task.setEnabled(not task.excluded)
+            task.check.setEnabled(not pure)
+            task.check.setVisible(not pure)
+            task.setAccessibleName(f"{task.text()}，本轮不执行" if task.excluded else f"查看{task.text()}设置")
+        with QSignalBlocker(self.ComboBox_after_use):
+            self.ComboBox_after_use.setCurrentIndex(0 if pure else config.ComboBox_after_use.value)
+        self.ComboBox_after_use.setEnabled(not pure and not self.is_running)
+        self.set_current_index(self.pages.currentIndex())
+        self._refresh_summary()
 
-    def _load_config(self):
-        for widget in self.findChildren(QWidget):
-            # 动态获取 config 对象中与 widget.objectName() 对应的属性值
-            config_item = getattr(config, widget.objectName(), None)
-            if config_item:
-                if isinstance(widget, CheckBox):
-                    widget.setChecked(config_item.value)  # 使用配置项的值设置 CheckBox 的状态
-                elif isinstance(widget, ComboBox):
-                    # widget.setPlaceholderText("未选择")
-                    widget.setCurrentIndex(config_item.value)
-                elif isinstance(widget, LineEdit):
-                    widget.setText(str(config_item.value))
-        self._load_item_config()
+    def _toggle_log(self, checked):
+        if checked:
+            with QSignalBlocker(self.report_toggle):
+                self.report_toggle.setChecked(False)
+        self._show_panel()
 
-    def _load_item_config(self):
-        item = QTreeWidgetItemIterator(self.select_person.tree)
-        while item.value():
-            config_item = getattr(config, self.person_dic[item.value().text(0)], None)
-            item.value().setCheckState(0, Qt.Checked if config_item.value else Qt.Unchecked)
-            item += 1
+    def _toggle_report(self, checked):
+        if checked:
+            with QSignalBlocker(self.log_toggle):
+                self.log_toggle.setChecked(False)
+        self._show_panel()
 
-        item2 = QTreeWidgetItemIterator(self.select_weapon.tree)
-        while item2.value():
-            config_item2 = getattr(config, self.weapon_dic[item2.value().text(0)], None)
-            item2.value().setCheckState(0, Qt.Checked if config_item2.value else Qt.Unchecked)
-            item2 += 1
+    def _show_panel(self):
+        if self.log_toggle.isChecked():
+            target = self.log_view
+        elif self.report_toggle.isChecked():
+            target = self.report_view
+        else:
+            target = self.pure_view if self.collect_only else self.SimpleCardWidget_2
+        self.right.setCurrentWidget(target)
 
-    def _connect_to_save_changed(self):
-        # 人物和武器的单独保存
-        self.select_person.itemStateChanged.connect(self.save_item_changed)
-        self.select_weapon.itemStateChanged.connect(self.save_item2_changed)
+    def _commit_limits(self):
+        if self.is_running or self.collect_only:
+            return True
+        # F1 也在此提交。空白、粘贴的无效文本或越界值一律关闭对应额度。
+        budget, quantity = self.shop_budget.value(), self.shop_quantity.value()
+        settings = {"shop_budget": budget or 0, "shop_quantity": quantity or 0}
+        if budget is None or quantity is None:
+            with QSignalBlocker(self.shop_unlimited):
+                self.shop_unlimited.setChecked(False)
+            settings["shop_unlimited"] = False
+        saved = self._save(settings)
+        self._refresh_summary()
+        return saved
 
-        children_list = get_all_children(self)
-        for children in children_list:
-            # 此时不能用lambda，会使传参出错
-            if isinstance(children, CheckBox):
-                # children.stateChanged.connect(lambda: save_changed(children))
-                children.stateChanged.connect(partial(self.save_changed, children))
-            elif isinstance(children, ComboBox):
-                children.currentIndexChanged.connect(partial(self.save_changed, children))
-            elif isinstance(children, LineEdit):
-                children.editingFinished.connect(partial(self.save_changed, children))
+    def _save(self, values):
+        old = {key: getattr(config, key).value for key in values}
+        if old == values:
+            return True
+        try:
+            for key, value in values.items():
+                config.set(getattr(config, key), value, save=False)
+            config.save()
+            self._save_failed = False
+        except (OSError, ValueError, TypeError):
+            self._save_failed = True
+            for key, value in old.items():
+                config.set(getattr(config, key), value, save=False)
+            self._load_config()
+            self._apply_mode()
+            InfoBar.error(title="无法保存设置", content="已恢复刚才的选择，请检查配置目录的写入权限。",
+                          position=InfoBarPosition.TOP_RIGHT, duration=4000, parent=self)
+            return False
+        return True
 
-    def set_hwnd(self, hwnd):
-        self.game_hwnd = hwnd
+    def save_characters(self, codes):
+        values = dict(zip(SLOT_KEYS, codes + ("",) * (len(SLOT_KEYS) - len(codes)), strict=True))
+        if not self._save(values):
+            self.picker.restore(ordered_codes(config.toDict().get("home_interface_person")))
+        self._refresh_summary()
+
+    def save_changed(self, widget):
+        if isinstance(widget, QCheckBox):
+            value = widget.isChecked()
+        elif isinstance(widget, ComboBox):
+            value = widget.currentIndex()
+        else:
+            raise TypeError("仅复选框和下拉框使用即时保存")
+        if self._save({widget.objectName(): value}):
+            for i, task in enumerate(self.rows):
+                if widget is task.check and value:
+                    self.set_current_index(i)
+                    break
+        self._refresh_summary()
+
+    def _check_tasks(self, enabled):
+        if self.collect_only:
+            return
+        self._save({task.check.objectName(): enabled for task in self.rows})
+        for task in self.rows:
+            with QSignalBlocker(task.check):
+                task.check.setChecked(getattr(config, task.check.objectName()).value is True)
+        self._refresh_summary()
+
+    def toggle_current_task(self, checked):
+        self.rows[self.pages.currentIndex()].check.setChecked(checked)
+
+    def _refresh_login(self):
+        direct = self.CheckBox_open_game_directly.isChecked()
+        self.PushButton_select_directory.setEnabled(direct)
+        self.LineEdit_game_directory.setEnabled(direct)
+        text = "自动启动" if direct else "游戏已打开时登录"
+        channel = self.server.currentText()
+        if self.server.currentIndex() <= 0:
+            self.rows[0].show_summary("请选择游戏渠道", True)
+        elif direct and not self.LineEdit_game_directory.text().strip():
+            self.rows[0].show_summary(f"{channel} · 请选择游戏目录", True)
+        else:
+            self.rows[0].show_summary(f"{channel} · {text}")
+
+    def _refresh_power_controls(self):
+        enabled = self.ComboBox_power_usage.currentIndex() == 1
+        self.CheckBox_is_use_power.setEnabled(enabled)
+        medicine = enabled and self.CheckBox_is_use_power.isChecked()
+        self.ComboBox_power_day.setEnabled(medicine)
+        reason = power_skip_reason()
+        self.power_status.setText("请先选择体力药的到期期限，否则会跳过常规后勤。" if medicine and reason
+                                  else "当前设置不会消耗体力或体力药。")
+        self.power_status.setVisible(bool(reason) and (medicine or self.CheckBox_use_power_4.isChecked()))
+        if not enabled:
+            self.rows[3].show_summary("不消耗体力 · 将跳过", True, "将跳过")
+        elif reason:
+            self.rows[3].show_summary("请设置体力药期限", True)
+        elif medicine:
+            self.rows[3].show_summary(f"使用 {self.ComboBox_power_day.currentText()}到期的体力药", short_detail="使用体力药")
+        else:
+            self.rows[3].show_summary("仅用现有体力")
+
+    def refresh_schedule(self):
+        active = ChasmModule.is_in_time_range()
+        self.chasm_status.setText("当前开放" if active else "暂未开放")
+        self.rows[5].show_summary("快速测评 · 排行奖励" if active else "暂未开放 · 将跳过",
+                                  not active, "" if active else "未开放")
+        self._refresh_banner()
+
+    def _refresh_summary(self):
+        self._refresh_login()
+        self._refresh_power_controls()
+        self.refresh_schedule()
+        self.show_shop_group()
+        extra = sum(box.isChecked() for box in (self.CheckBox_mail, self.CheckBox_fish_bait,
+                                               self.CheckBox_dormitory, self.CheckBox_redeem_code))
+        self.rows[1].show_summary("好友体力 · 免费物资" if self.collect_only
+                                  else "好友体力 · 每日物资" + (f"  +{extra}" if extra else ""))
+        picks = self.picker.codes
+        valid = [code for code in picks if code in BY_CODE]
+        if len(valid) < len(picks):
+            self.rows[4].show_summary(f"{len(valid)} 位可用 · 旧代号将跳过", True)
+        else:
+            names = " → ".join(valid[:2])
+            if len(valid) > 2:
+                names += f" 等 {len(valid)} 位"
+            use_chip = self.CheckBox_is_use_chip.isChecked() and bool(valid)
+            if use_chip:
+                names = f"{len(valid)} 位 · 可用记忆嵌片"
+            self.rows[4].show_summary(names or "未选择角色 · 将跳过", not valid,
+                                      "可用嵌片" if use_chip else "")
+        self.rows[6].show_summary("日常任务 · 定期任务")
+        self._sync_task_header()
+        if not self.is_running:
+            for task in self.rows:
+                task.result = ""
+                task.update()
+        self._refresh_banner()
+
+    def _refresh_banner(self):
+        if self.is_running or self.window_probe.running or any(task.result for task in self.rows):
+            return
+        pending = sum(task.warning and task.check.isChecked() for task in self.rows)
+        if self.server.currentIndex() <= 0:
+            self.banner.set_state("请先选择游戏渠道" if self.collect_only else "请在自动登录中选择游戏渠道")
+        elif self.collect_only:
+            self.banner.set_state("仅领取免费物资和任务奖励，完成后保留游戏窗口")
+        elif pending:
+            self.banner.set_state(f"清单中有 {pending} 项需检查，请查看左侧提示")
+        else:
+            self.banner.set_state("按清单顺序执行，跳过活动与凭证")
+
+    def _sync_task_header(self):
+        count = sum(task.check.isChecked() for task in self.rows)
+        self.task_count.setText(f"{count} / {len(self.rows)}")
+        self.PushButton_select_all.setEnabled(count < len(self.rows))
+        self.PushButton_no_select.setEnabled(count > 0)
+        active = self.rows[self.pages.currentIndex()]
+        checked = active.check.isChecked()
+        self.picker.set_included(self.CheckBox_person_5.isChecked())
+        self.include.setChecked(checked)
+        self.include.setText("已加入清单" if checked else "加入清单")
+        self.include.setToolTip("点击从本次执行清单移除" if checked else "点击加入本次执行清单")
+        self.TitleLabel_setting.setText(active.text())
+
+    def set_current_index(self, index):
+        self.log_toggle.setChecked(False)
+        self.report_toggle.setChecked(False)
+        self._show_panel()
+        if not self.collect_only:
+            self.pages.setCurrentIndex(index)
+        for i, task in enumerate(self.rows):
+            task.active = task.check.isChecked() if self.collect_only else i == index
+            task.update()
+        self._sync_task_header()
+        if index == 2:
+            self.show_shop_group()
+        if index == 5:
+            self.refresh_schedule()
+
+    def set_shop_group(self, checked):
+        group = self.shop_keys[self.shop_tabs.checkedId()]
+        boxes = self.shop_groups[group]
+        if self._save({box.objectName(): checked for box in boxes}):
+            for box in boxes:
+                with QSignalBlocker(box):
+                    box.setChecked(checked)
+        self._refresh_summary()
+
+    def show_shop_group(self):
+        group = self.shop_keys[self.shop_tabs.checkedId()]
+        boxes = self.shop_groups[group]
+        cols = min(4, max(2, (self.width() - self.SimpleCardWidget_option.width() - 106) // 172))
+        if (group, cols) != self.shop_layout_key:
+            self.shop_layout_key = (group, cols)
+            while self.shop_grid.count():
+                self.shop_grid.takeAt(0).widget().hide()
+            for i, box in enumerate(boxes):
+                self.shop_grid.addWidget(box, *divmod(i, cols))
+                box.show()
+            for i in range(4):
+                self.shop_grid.setColumnStretch(i, int(i < cols))
+            self.shop_scroll.verticalScrollBar().setValue(0)
+        counts = [sum(box.isChecked() for box in self.shop_groups[key]) for key in self.shop_keys]
+        selected = counts[self.shop_tabs.checkedId()]
+        self.shop_all.setEnabled(selected != len(boxes))
+        self.shop_none.setEnabled(bool(selected))
+        self.shop_total.setText(f"本组 {selected} / {len(boxes)}")
+        count = sum(counts)
+        self.shop_summary.setText(f"共选 {count} 种   ·   材料 {counts[0]}   ·   武器 {counts[1]}   ·   碎片 {counts[2]}")
+        budget, quantity = self.shop_budget.value(), self.shop_quantity.value()
+        unlimited = self.shop_unlimited.isChecked()
+        maximum = self.shop_maximum.isChecked()
+        valid = budget is not None and quantity is not None
+        self.shop_unlimited.setEnabled(unlimited or valid)
+        self.shop_budget.setEnabled(not unlimited or budget is None)
+        show_quantity = not maximum or quantity is None
+        self.shop_quantity.setEnabled(show_quantity)
+        self.shop_quantity.setVisible(show_quantity)
+        self.quantity_label.setText("每种最多" if show_quantity else "每种数量")
+        if budget is None or quantity is None:
+            hint = "请输入整数，预算为 0 到 99,999,999，每种为 1 到 99。无效时跳过商店。"
+        elif unlimited and maximum:
+            hint = "不设预算且按最大数量购买，可能用完通用银。金额不明时停止。"
+        elif unlimited:
+            hint = f"不设预算，每种最多 {quantity} 件。仅使用通用银，金额不明时停止。"
+        elif not budget:
+            hint = "预算为 0，本轮不购买。可输入通用银总额，或勾选「不设预算」。"
+        elif maximum:
+            hint = "按游戏最大数量购买。超出剩余预算不买，无法核对金额就停止。"
+        else:
+            hint = f"每种最多 {quantity} 件，合计不超过 {budget:,} 通用银。金额不明时停止。"
+        tone = "error" if not valid or (unlimited and maximum) else "warning"
+        if self.shop_notice.property("tone") != tone:
+            self.shop_notice.setProperty("tone", tone)
+            self.shop_notice.style().unpolish(self.shop_notice)
+            self.shop_notice.style().polish(self.shop_notice)
+        self.shop_notice.setText(hint)
+        if not count:
+            self.rows[2].show_summary("未选择商品 · 将跳过", True, "未选商品")
+        elif budget is None or quantity is None:
+            self.rows[2].show_summary("限额无效 · 将跳过", True, "限额无效")
+        elif unlimited:
+            amount = "最大" if maximum else f"每种 {quantity} 件"
+            self.rows[2].show_summary(f"不设预算 · {amount} · {count} 种", maximum,
+                                      "最大不限额" if maximum else "不设预算")
+        elif not budget:
+            self.rows[2].show_summary("预算为 0 · 将跳过", True, "预算为 0")
+        else:
+            self.rows[2].show_summary(f"{count} 种 · {budget:,} 通用银", False, "用通用银")
+        self._refresh_banner()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "log_toggle"):
+            self._fit_workspace()
+
+    def _fit_workspace(self):
+        short = self.height() < 686
+        small = self.width() < 925 or short
+        self.SimpleCardWidget_option.setFixedWidth(max(250, min(344, int(self.width() * .275))))
+        self.root_layout.setContentsMargins(*((9, 5, 10, 5) if small else (14, 8, 20, 8)))
+        self.picker.set_compact(short)
+        for task in self.rows:
+            task.setMinimumHeight(35 if short else 47)
+        details = self.SimpleCardWidget_2.layout()
+        details.setContentsMargins(*((14, 6, 14, 7) if short else (20, 11, 20, 13)))
+        details.setSpacing(6 if short else 11)
+        task_layout = self.SimpleCardWidget_option.layout()
+        task_layout.setContentsMargins(9, 6 if short else 11, 9, 9 if short else 12)
+        task_layout.setSpacing(6 if short else 7)
+        task_layout.itemAt(0).layout().setContentsMargins(10, 2, 3, 2 if short else 6)
+        self.root_layout.setSpacing(7 if small else 12)
+        self.banner.setFixedHeight(68 if short else 79 if small else min(120, int(self.height() * .124)))
+        self.show_shop_group()
+
+    def show_log_message(self, level, message):
+        self.log_toggle.show_message(level, message)
+        if level in ("ERROR", "CRITICAL"):
+            self.log_toggle.setChecked(True)
 
     def on_path_tutorial_click(self):
-        """查找启动器路径教程，记得添加进build路径"""
+        """说明各渠道游戏目录的位置。"""
         view = FlyoutView(
             title="如何查找对应游戏路径",
-            content='不管你是哪个渠道服的玩家，第一步都应该先去设置里选服\n国际服选完服之后选择类似"E:\SteamLibrary\steamapps\common\SNOWBREAK"的路径\n官服和b服的玩家打开尘白启动器，新版或者旧版启动器都找到启动器里对应的设置\n在下面的路径选择中找到并选择刚才你看到的路径',
-            image="asset/path_tutorial.png",
+            content="先在自动登录页选择游戏渠道。官服和 B 服可在启动器设置中查找安装目录。\n国际服请选择 Steam 游戏库中的 SNOWBREAK 文件夹。",
             isClosable=True,
         )
         # 调整布局
@@ -311,575 +658,324 @@ class Home(QFrame, Ui_home, BaseInterface):
         w = Flyout.make(view, self.PrimaryPushButton_path_tutorial, self)
         view.closed.connect(w.close)
 
-    def update_online(self):
-        """通过gitee在线更新(停用)"""
-        text = get_gitee_text("update_data.txt")
-        # 返回字典说明必定出现报错了
-        if isinstance(text, dict):
-            logger.error(text["error"])
-            return
-        # 只有在获得新内容的时候才做更新动作,text[0]为第一行：坐标等数据
-        if text[0] != config.update_data.value or not config.date_tip.value:
-            if config.isLog.value:
-                logger.info(f'获取到更新信息：{text[0]}')
-            # 更新配置
-            config.set(config.update_data, text[0])
-
-            data = text[0].split("_")
-            # 设置任务名
-            config.set(config.task_name, data[9])
-            # 更新链活动提醒
-            url = f"https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid={data[10]}&id={data[11]}"
-
-            self.get_tips(url=url)
-            # 更新材料和深渊位置在use_power.py
-        else:
-            # 获取本地保存的信息
-            self.get_tips()
-
-    def update_online_cloudflare(self):
-        """通过cloudflare在线更新（异步）更新内容包括版本号，版本坐标，兑换码"""
-        # 创建异步网络请求线程
-        self.cloudflare_thread = CloudflareUpdateThread()
-        self.cloudflare_thread.update_finished.connect(self._handle_cloudflare_success)
-        self.cloudflare_thread.update_failed.connect(self._handle_cloudflare_error)
-        self.cloudflare_thread.start()
-
-    def _handle_cloudflare_success(self, data):
-        """处理Cloudflare数据获取成功"""
-        try:
-            # 检查数据结构是否正确
-            if 'data' not in data:
-                logger.error('通过cloudflare在线更新出错: 返回数据格式不正确')
-                self.get_tips()
-                return
-
-            online_data = data["data"]
-
-            # 检查必要的字段是否存在
-            required_fields = ['updateData', 'redeemCodes', 'version']
-            update_data_fields = ['linkCatId', 'linkId', 'questName']
-
-            for field in required_fields:
-                if field not in online_data:
-                    logger.error(f'通过cloudflare在线更新出错: 缺少必要字段 {field}')
-                    self.get_tips()
-                    return
-
-            if 'updateData' in online_data:
-                for field in update_data_fields:
-                    if field not in online_data['updateData']:
-                        logger.error(f'通过cloudflare在线更新出错: updateData缺少必要字段 {field}')
-                        self.get_tips()
-                        return
-
-            # 解析为结构化数据对象
-            try:
-                # 直接用Pydantic解析整个响应
-                response = ApiResponse(**data)
-
-                # 处理更新逻辑
-                self._handle_update_logic(data, online_data, response)
-
-            except Exception as e:
-                logger.error(f'解析API响应数据时出错: {str(e)}')
-                traceback.print_exc()
-                # 如果解析失败，回退到原始处理方式
-                self._handle_update_logic_fallback(data, online_data)
-
-        except Exception as e:
-            logger.error(f'处理Cloudflare数据时出错: {str(e)}')
-            self.get_tips()
-
-    def _handle_cloudflare_error(self, error_msg):
-        """处理Cloudflare数据获取失败"""
-        logger.error(f'通过cloudflare在线更新出错: {error_msg}')
-        # 获取本地保存的信息
-        self.get_tips()
-
-    def _handle_update_logic(self, raw_data: Dict[str, Any], online_data: Dict[str, Any], response: ApiResponse):
-        """处理更新数据的业务逻辑"""
-        local_config_data = parse_config_update_data(config.update_data.value)
-
-        # 不管本地有没有数据，都应该进行版本更新检查
-        online_version = response.data.version
-        local_version = get_local_version()
-
-        if local_version != online_version:
-            logger.info(f"出现版本更新{local_version}→{online_version}，可以前往github或者q群下载新版安装包")
-        else:
-            pass
-
-        if not local_config_data:
-            # 首次获取数据或本地数据格式不正确
-            config.set(config.update_data, raw_data)
-            if config.isLog.value:
-                logger.info(f'获取到更新信息：{online_data}')
-            # 更新链活动提醒
-            url = f"https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid={response.data.updateData.linkCatId}&id={response.data.updateData.linkId}"
-            self.get_tips(url=url)
-            InfoBar.success(
-                title='获取更新成功',
-                content=f"检测到新的 兑换码 活动信息",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=10000,
-                parent=self
-            )
-        else:
-            # 比较在线数据和本地数据
-            if online_data != local_config_data.data.model_dump():
-                content = ''
-                # 出现了兑换码数据的更新
-                local_redeem_codes = [code.model_dump() for code in local_config_data.data.redeemCodes]
-                if online_data['redeemCodes'] != [] and online_data['redeemCodes'] != local_redeem_codes:
-                    new_used_codes = []
-                    old_used_codes = config.used_codes.value
-                    for code in response.data.redeemCodes:
-                        if code.code in old_used_codes:
-                            new_used_codes.append(code.code)
-                    config.set(config.used_codes, new_used_codes)  # 更新以用兑换码的列表
-                    content += ' 兑换码 '
-
-                if online_data['updateData'] != local_config_data.data.updateData.model_dump():
-                    content += ' 活动信息 '
-
-                if config.isLog.value:
-                    logger.info(f'获取到更新信息：{online_data}')
-                config.set(config.update_data, raw_data)
-                config.set(config.task_name, response.data.updateData.questName)
-                # 更新链活动提醒
-                url = f"https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid={response.data.updateData.linkCatId}&id={response.data.updateData.linkId}"
-                self.get_tips(url=url)
-                InfoBar.success(
-                    title='获取更新成功',
-                    content=f"检测到新的{content}",
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP_RIGHT,
-                    duration=10000,
-                    parent=self
-                )
-            else:
-                self.get_tips()  # 获取本地保存的信息
-
-    def _handle_update_logic_fallback(self, data, online_data):
-        """原始的数据处理逻辑（回退方案）"""
-        if not config.update_data.value:
-            config.set(config.update_data, data)
-            if config.isLog.value:
-                logger.info(f'获取到更新信息：{online_data}')
-            # 更新链活动提醒
-            catId = online_data["updateData"]["linkCatId"]
-            linkId = online_data["updateData"]["linkId"]
-            url = f"https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid={catId}&id={linkId}"
-            self.get_tips(url=url)
-            InfoBar.success(
-                title='获取更新成功',
-                content=f"检测到新的 兑换码 活动信息",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=10000,
-                parent=self
-            )
-        else:
-            # 检查本地数据结构是否正确
-            if not isinstance(config.update_data.value, dict) or 'data' not in config.update_data.value:
-                logger.error('本地配置数据格式不正确，使用在线数据')
-                config.set(config.update_data, data)
-                config.set(config.task_name, online_data["updateData"]["questName"])
-                catId = online_data["updateData"]["linkCatId"]
-                linkId = online_data["updateData"]["linkId"]
-                url = f"https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid={catId}&id={linkId}"
-                self.get_tips(url=url)
-                return
-
-            local_data = config.update_data.value["data"]
-            if online_data != local_data:
-                content = ''
-                # 出现了兑换码数据的更新
-                if online_data['redeemCodes'] != local_data['redeemCodes']:
-                    new_used_codes = []
-                    old_used_codes = config.used_codes.value
-                    for code in online_data['redeemCodes']:
-                        if code['code'] in old_used_codes:
-                            new_used_codes.append(code['code'])
-                    config.set(config.used_codes, new_used_codes)  # 更新以用兑换码的列表
-                    content += ' 兑换码 '
-                if online_data['updateData'] != local_data['updateData']:
-                    content += ' 活动信息 '
-                if config.isLog.value:
-                    logger.info(f'获取到更新信息：{online_data}')
-                config.set(config.update_data, data)
-                config.set(config.task_name, online_data["updateData"]["questName"])
-                # 更新链活动提醒
-                catId = online_data["updateData"]["linkCatId"]
-                linkId = online_data["updateData"]["linkId"]
-                url = f"https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid={catId}&id={linkId}"
-                self.get_tips(url=url)
-                InfoBar.success(
-                    title='获取更新成功',
-                    content=f"检测到新的{content}",
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP_RIGHT,
-                    duration=10000,
-                    parent=self
-                )
-            else:
-                self.get_tips()  # 获取本地保存的信息
-
     def on_select_directory_click(self):
         """ 选择启动器路径 """
-        # file_path, _ = QFileDialog.getOpenFileName(self, "选择启动器", config.LineEdit_game_directory.value,
-        #                                            "Executable Files (*.exe);;All Files (*)")
         folder = QFileDialog.getExistingDirectory(self, '选择游戏文件夹', "./")
         if not folder or config.LineEdit_game_directory.value == folder:
             return
-        self.LineEdit_game_directory.setText(folder)
-        self.LineEdit_game_directory.editingFinished.emit()
+        if self._save({"LineEdit_game_directory": folder}):
+            self.LineEdit_game_directory.setText(folder)
+            self._refresh_summary()
 
     def on_reset_codes_click(self):
-        content = ''
-        if self.textBrowser_import_codes.toPlainText():
-            self.textBrowser_import_codes.setText("")
-        # 重置导入
-        if config.import_codes.value:
-            config.set(config.import_codes, [])
-            content += ' 导入 '
-        # 重置已使用
-        if config.used_codes.value:
-            config.set(config.used_codes, [])
-            content += ' 已使用 '
-
-        InfoBar.success(
-            title='重置成功',
-            content=f"已重置 导入展示 {content}",
-            orient=Qt.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=2000,
-            parent=self
-        )
+        if not config.import_codes.value and not config.used_codes.value:
+            return
+        dialog = MessageBox("重置兑换记录", "将清空已导入和已使用的兑换码记录。此操作无法撤销。", self)
+        if dialog.exec() and self._save({"import_codes": [], "used_codes": []}):
+            self.textBrowser_import_codes.clear()
 
     def on_import_codes_click(self):
         """点击了导入兑换码按钮"""
-        def filter_codes(text):
-            lines = text.splitlines()
-            result = []
-            for line in lines:
-                # 去除行首尾空白字符
-                stripped_line = line.strip()
-                # 检查是否以"卡号："开头
-                if ':' in stripped_line:
-                    code = stripped_line.split(':')[-1]
-                    result.append(code)
-                elif '：' in stripped_line:
-                    code = stripped_line.split('：')[-1]
-                    result.append(code)
-                else:
-                    # 如果没有冒号
-                    result.append(stripped_line)
-            # 将结果重新组合成每行一个的字符串并设置显示
-            self.textBrowser_import_codes.setText("\n".join(result))
-            # 返回列表
-            return result
-
         w = CustomMessageBox(self, "导入兑换码", "text_edit")
         w.content.setEnabled(True)
         w.content.setPlaceholderText("一行一个兑换码")
         if w.exec():
             raw_codes = w.content.toPlainText()
-            codes = filter_codes(raw_codes)
-            config.set(config.import_codes, codes)
+            lines = [line.replace('：', ':').rsplit(':', 1)[-1] for line in raw_codes.splitlines()]
+            codes = normalize_codes(lines)
+            if self._save({"import_codes": codes}):
+                self.textBrowser_import_codes.setPlainText("\n".join(codes))
 
-    def change_auto_open(self, state):
-        if state == 2:
-            InfoBar.success(
-                title='已开启',
-                content=f"点击“开始”按钮时将自动启动游戏",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=2000,
-                parent=self
-            )
-        else:
-            InfoBar.success(
-                title='已关闭',
-                content=f"点击“开始”按钮时不会自动启动游戏",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=2000,
-                parent=self
-            )
+    def _publish_report(self, outcome, reason="", *, show=False):
+        report = self.pending_report
+        self.pending_report = None
+        if report is None or not report.rows:
+            return
+        report.finish(outcome, reason)
+        saved = True
+        if self.report_path is not None:
+            try:
+                report.save(self.report_path)
+            except OSError:
+                saved = False
+                logger.warning("无法保存本轮报告，关闭助手前可以复制摘要")
+        self.report_view.set_report(report, saved=saved)
+        if show:
+            self.report_toggle.setChecked(True)
 
-    def open_game_directly(self):
-        """直接启动游戏"""
-        start_path = os.path.normpath(config.LineEdit_game_directory.value)
-        game_channel = config.server_interface.value
-
-        exe_path = resolve_game_exe(start_path)
+    def open_game_directly(self, tasks):
+        path = config.LineEdit_game_directory.value
+        if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isdir(path):
+            logger.error("请先选择有效的游戏安装目录")
+            self._publish_report("failed", "请先选择有效的游戏安装目录")
+            return
+        start_path = os.path.normpath(path)
         try:
-            # 检查游戏主程序是否存在
+            exe_path = resolve_game_exe(start_path)
             if not exe_path:
-                logger.error(f"未找到游戏主程序 Game.exe，请检查路径: {start_path}")
+                logger.error("未找到游戏主程序，请检查游戏目录")
+                self._publish_report("failed", "未找到游戏主程序，请检查游戏目录")
                 return
-
-            launch_args = get_start_arguments(start_path, game_channel, exe_path=exe_path)
-            if not launch_args:
-                logger.error(f"游戏启动失败未找到对应参数，start_path：{start_path}，game_channel:{game_channel}")
+            args = get_start_arguments(start_path, config.server_interface.value, exe_path=exe_path)
+            if not args:
+                logger.error("游戏启动参数不完整，请检查游戏渠道和目录")
+                self._publish_report("failed", "游戏启动参数不完整，请检查游戏渠道和目录")
                 return
-
-            if not is_exist_snowbreak():
-                # 尝试以管理员权限运行
-                subprocess.Popen([exe_path] + launch_args)
-                logger.debug(f"正在启动 {exe_path} {launch_args}")
-            else:
-                logger.info("游戏窗口已存在")
-            self.check_game_window_timer.start(500)
-        except FileNotFoundError:
-            logger.error(f'没有找到对应文件: {exe_path}')
-        except Exception as e:
-            logger.error(f'出现报错: {e}')
+            subprocess.Popen([exe_path] + args)
+        except Exception as exc:  # noqa: BLE001  启动参数解析和系统启动失败时都不能进入等待
+            logger.error("无法启动游戏：%s", exc)
+            self._publish_report("failed", "无法启动游戏，请检查渠道和安装目录")
+            return
+        self.waiting_tasks = tasks
+        self.game_deadline = time.monotonic() + GAME_START_TIMEOUT
+        self.check_game_window_timer.start(500)
+        self.set_running(True)
+        self.banner.set_state("等待游戏窗口，可随时停止")
+        logger.info("等待游戏窗口，可点击停止取消等待")
 
     def check_game_open(self):
-        hwnd = is_exist_snowbreak()
-        if hwnd:
-            self.check_game_window_timer.stop()
-            logger.info(f'已检测到游戏窗口：{hwnd}')
-            self.after_start_button_click(self.checkbox_dic)
+        if self.waiting_tasks is None:
+            return
+        if time.monotonic() >= self.game_deadline:
+            self.cancel_wait(timed_out=True)
+            logger.error("等待游戏窗口超时，已取消日常任务")
+            return
+        try:
+            hwnd = is_exist_snowbreak()
+            if not hwnd or win32gui.IsIconic(hwnd):
+                return
+            left, top, right, bottom = win32gui.GetClientRect(hwnd)
+            if right <= left or bottom <= top:
+                return
+        except win32gui.error:
+            # 游戏可能替换临时启动窗口，下一轮再检查，不提前耗尽启动预算。
+            return
+        tasks = self.waiting_tasks
+        self.check_game_window_timer.stop()
+        self.waiting_tasks = None
+        self.start_daily(tasks)
+
+    def cancel_wait(self, *, timed_out=False):
+        self.check_game_window_timer.stop()
+        self.waiting_tasks = None
+        self.set_running(False)
+        message = "等待游戏窗口超时" if timed_out else "已取消等待游戏窗口"
+        self.banner.set_state(message)
+        self._publish_report("failed" if timed_out else "stopped", message, show=True)
+
+    def _set_checking(self, checking):
+        self.check_window.setEnabled(not checking and not self.is_running)
+        for button in (self.check_tabs, self.pure_check_tabs):
+            button.setEnabled(not checking and not self.is_running)
+        self.check_window.setText("检查中…" if checking else "检查窗口")
+        self.PushButton_start.setEnabled(not checking)
+
+    def open_tab_check(self):
+        if self.is_running or self.window_probe.running or self.tab_dialog is not None:
+            return
+        if config.server_interface.value == 2:
+            InfoBar.warning(title="暂不支持国际服标签", content="当前只支持简体中文客户端的日常和定期任务页。",
+                            position=InfoBarPosition.TOP_RIGHT, duration=5000, parent=self)
+            return
+        self.tab_dialog = TaskTabDialog(self)
+        try:
+            self.tab_dialog.exec()
+        finally:
+            self.tab_dialog.deleteLater()
+            self.tab_dialog = None
+
+    def check_capture(self):
+        if self.is_running or self.window_probe.running or self.tab_dialog is not None:
+            return
+        self._set_checking(True)
+        self.banner.set_state("正在检查游戏窗口，不执行任务")
+        self.window_probe.start(config.server_interface.value)
+
+    def show_capture_result(self, status):
+        self._set_checking(False)
+        self.banner.set_state(status.title)
+        ok = status is WindowStatus.READY
+        (logger.info if ok else logger.warning)("%s。%s", status.title, status.detail)
+        show = InfoBar.success if ok else InfoBar.warning
+        show(title=status.title, content=status.detail, orient=Qt.Vertical,
+             position=InfoBarPosition.TOP_RIGHT, duration=4500 if ok else 10000, parent=self)
 
     def on_start_button_click(self):
-        """点击开始按钮后的逻辑"""
-        checkbox_dic = {}
-        for checkbox in self.SimpleCardWidget_option.findChildren(CheckBox):
-            if checkbox.isChecked():
-                checkbox_dic[checkbox.objectName()] = True
-            else:
-                checkbox_dic[checkbox.objectName()] = False
+        if self.window_probe.running or self.tab_dialog is not None:
+            return
+        if self.waiting_tasks is not None:
+            self.cancel_wait()
+            logger.info("已停止等待游戏窗口")
+            return
+        if self.start_thread is not None:
+            self.start_thread.stop()
+            self.PushButton_start.set_running(True, stopping=True)
+            self.banner.set_state("正在停止，等待当前操作退出")
+            return
 
-        # 开启游戏:勾选了自动登录、游戏窗口未打开且勾选了自动登录游戏
-        if config.CheckBox_open_game_directly.value and not is_exist_snowbreak() and config.CheckBox_entry_1.value:
-            self.checkbox_dic = checkbox_dic
-            self.open_game_directly()
-        else:
-            self.after_start_button_click(checkbox_dic)
-
-    def after_start_button_click(self, checkbox_dic):
-        if any(checkbox_dic.values()):
-            if not self.is_running:
-                # 对字典进行排序
-                sorted_dict = dict(
-                    sorted(checkbox_dic.items(), key=lambda item: int(re.search(r'\d+', item[0]).group())))
-                # logger.debug(sorted_dict)
-                self.redirectOutput(self.textBrowser_log)
-                self.start_thread = StartThread(sorted_dict)
-                self.start_thread.start()
-                self.start_thread.is_running_signal.connect(self.handle_start)
-            else:
-                self.start_thread.stop()
-        else:
-            # logger.error("需要至少勾选一项任务才能开始")
-            InfoBar.error(
-                title='未勾选工作',
-                content="需要至少勾选一项工作才能开始",
-                orient=Qt.Horizontal,
-                isClosable=False,  # disable close button
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=2000,
-                parent=self
+        if not self._commit_limits() or self._save_failed:
+            InfoBar.error(title="设置尚未保存", content="请检查配置目录的写入权限并重新保存设置后再开始。",
+                          position=InfoBarPosition.TOP_RIGHT, duration=5000, parent=self)
+            return
+        selected = FREE_KEYS if self.collect_only else {
+            task.check.objectName() for task in self.rows if task.check.isChecked()
+        }
+        self._refresh_summary()
+        self.redirectOutput(self.textBrowser_log)
+        names = [name for key, name, _ in DAILY_TASKS if key in selected]
+        self.pending_report = RunReport(names, self.collect_only)
+        tasks = daily_queue(selected, logger, collect_only=self.collect_only, report=self.pending_report)
+        if not tasks:
+            self._publish_report("skipped")
+            tip = "请先勾选至少一项日常任务。"
+            if "CheckBox_use_power_4" in selected:
+                tip = power_skip_reason()
+                self.set_current_index(3)
+            elif "CheckBox_shop_3" in selected:
+                tip = shop_skip_reason() if has_selected_goods() else "请在商店设置中勾选具体商品。"
+                self.set_current_index(2)
+            elif "CheckBox_person_5" in selected:
+                tip = "请在角色碎片中勾选至少一位已收录的角色。"
+                self.set_current_index(4)
+            elif "CheckBox_chasm_6" in selected:
+                tip = "当前不在拟境开放时间内，已跳过。"
+            InfoBar.warning(
+                title="没有可执行的任务", content=tip,
+                position=InfoBarPosition.TOP_RIGHT, duration=4000, parent=self,
             )
+            return
 
-    def handle_start(self, str_flag):
-        """设置按钮"""
-        if str_flag == 'start':
-            self.is_running = True
-            self.set_checkbox_enable(False)
-            self.PushButton_start.setText("停止")
-        elif str_flag == 'end':
-            self.is_running = False
-            self.set_checkbox_enable(True)
-            self.PushButton_start.setText("开始")
-            # 后处理
+        self.game_hwnd = None
+        if config.server_interface.value not in (0, 1, 2):
+            message = "请选择游戏渠道" if self.collect_only else "游戏渠道未设置，请在自动登录中选择"
+            logger.error(message)
+            self._publish_report("failed", message)
+            self.set_current_index(0)
+            return
+        if not self.collect_only and config.CheckBox_open_game_directly.value and self.CheckBox_entry_1.isChecked():
+            try:
+                running = is_exist_snowbreak()
+            except win32gui.error as exc:
+                logger.error("无法识别现有游戏窗口：%s", exc)
+                self._publish_report("failed", "无法识别现有游戏窗口")
+                return
+            if not running:
+                self.open_game_directly(tasks)
+                return
+        self.start_daily(tasks)
+
+    def start_daily(self, tasks):
+        self.set_running(True)
+        self.start_thread = StartThread(tasks, report=self.pending_report)
+        self.pending_report = self.start_thread.report
+        self.start_thread.progress.connect(self.report_progress)
+        self.start_thread.finished.connect(self.finish_daily)
+        for task in self.rows:
+            if task.check.isChecked():
+                task.result = "等待执行" if any(name == task.text() for name, _ in tasks) else "已跳过"
+                task.update()
+        self.start_thread.start()
+
+    def set_running(self, running):
+        self.is_running = running
+        self.check_window.setEnabled(not running)
+        for button in (self.check_tabs, self.pure_check_tabs):
+            button.setEnabled(not running and not self.window_probe.running)
+        self.SimpleCardWidget_option.setEnabled(not running)
+        self.SimpleCardWidget_2.setEnabled(not running)
+        self.ComboBox_after_use.setEnabled(not running and not self.collect_only)
+        self.pure_server.setEnabled(not running)
+        settings = getattr(self.parent, "settingInterface", None)
+        if settings is not None:
+            settings.serverCard.setEnabled(not running)
+        self.banner.mode_switch.setEnabled(not running)
+        self.report_toggle.setText("上次报告" if running else "执行报告")
+        self.PushButton_start.set_running(running)
+        if running:
+            self.banner.set_state("准备连接游戏窗口")
+
+    def report_progress(self, name, status):
+        if self.start_thread is None:
+            return
+        for task in self.rows:
+            if task.text() == name:
+                task.result = status
+                self.task_scroll.ensureWidgetVisible(task, 0, 6)
+                task.update()
+        if status == "执行中" and not self.start_thread.cancelled.is_set():
+            names = [item[0] for item in self.start_thread.tasks]
+            self.banner.set_state(f"正在执行  {names.index(name) + 1} / {len(names)}    ·    {name}")
+
+    def finish_daily(self):
+        worker = self.start_thread
+        self.start_thread = None
+        self.set_running(False)
+        state = "stopped" if worker.cancelled.is_set() else worker.outcome
+        failure = worker.connection_failure if state != "stopped" else None
+        self.banner.set_state(failure.title if failure else {
+            "end": "日常流程已结束", "failed": "部分任务未完成，请查看执行报告",
+            "skipped": "本次任务均已跳过", "no_auto": "无法连接游戏，请检查窗口与渠道",
+            "stopped": "已停止执行",
+        }.get(state, "流程已结束"))
+        for task in self.rows:
+            if task.result == "执行中":
+                task.result = "已停止" if state == "stopped" else "未完成"
+            if task.result == "等待执行":
+                task.result = "未执行"
+            task.update()
+        self.pending_report = worker.report
+        self._publish_report(state, show=True)
+        worker.deleteLater()
+        self.game_hwnd = worker.auto.hwnd if worker.auto else None
+        self.resize_window(worker.original_window_rect)
+        if getattr(self.parent, "_closing_daily", False):
+            QTimer.singleShot(0, self.parent.close)
+            return
+        if worker.cancelled.is_set():
+            return
+        if worker.outcome == "end" and not worker.report.collect_only:
             self.after_finish()
-            self.resize_window()  # 把窗口还原成原本位置
-        elif str_flag == 'no_auto':
-            self.is_running = False
-            self.set_checkbox_enable(True)
-            self.PushButton_start.setText("开始")
-            text = "助手会自动缩放窗口至1920*1080" if config.autoScaling.value else "然后手动缩放窗口到16:9并贴在屏幕左上角"
+        elif worker.outcome == "no_auto":
             InfoBar.error(
-                title='未成功初始化auto',
-                content=f"未打开游戏，{text}，然后再点击开始",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=5000,
-                parent=self
+                title=failure.title if failure else "无法连接游戏窗口",
+                content=failure.detail if failure else "请确认游戏已打开、渠道正确，并使用 16:9 画面。",
+                orient=Qt.Vertical,
+                position=InfoBarPosition.TOP_RIGHT, duration=5000, parent=self,
             )
 
-    def resize_window(self):
-        # 恢复窗口
-        if config.is_resize.value is not None:
-            state = config.is_resize.value
-            config.set(config.is_resize, None)
-            win32gui.SetWindowPos(
-                self.game_hwnd,
-                win32con.HWND_TOP,
-                state[0],  # 原始左边界
-                state[1],  # 原始上边界
-                state[2] - state[0],  # 宽度
-                state[3] - state[1],  # 高度
-                win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
-            )
+    def has_game_window(self):
+        # 仅使用本轮任务实际连接过的窗口，失效或被复用的句柄不能用来关闭游戏。
+        return (self.game_hwnd and win32gui.IsWindow(self.game_hwnd)
+                and is_exist_snowbreak() == self.game_hwnd)
+
+    def resize_window(self, state):
+        if not state or self.game_hwnd is None:
+            return
+        try:
+            if self.has_game_window() and len(state) == 4:
+                win32gui.SetWindowPos(
+                    self.game_hwnd, win32con.HWND_TOP, state[0], state[1],
+                    state[2] - state[0], state[3] - state[1],
+                    win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
+                )
+        except (TypeError, ValueError, win32gui.error) as exc:
+            logger.warning("跳过游戏窗口还原：%s", exc)
 
     def after_finish(self):
-        # 任务结束后的后处理
-        if self.ComboBox_after_use.currentIndex() == 0:
-            return
-        elif self.ComboBox_after_use.currentIndex() == 1:
-            if self.game_hwnd:
-                win32gui.SendMessage(self.game_hwnd, win32con.WM_CLOSE, 0, 0)
-            else:
-                self.logger.warn('home未获取窗口句柄，无法关闭游戏')
+        action = self.ComboBox_after_use.currentIndex()
+        if action in (1, 3):
+            try:
+                if self.has_game_window():
+                    win32gui.PostMessage(self.game_hwnd, win32con.WM_CLOSE, 0, 0)
+                else:
+                    logger.warning("游戏窗口已关闭或发生变化，跳过退出游戏")
+            except win32gui.error as exc:
+                logger.warning("无法退出游戏：%s", exc)
+        if action in (1, 2):
             self.parent.close()
-        elif self.ComboBox_after_use.currentIndex() == 2:
-            self.parent.close()
-        elif self.ComboBox_after_use.currentIndex() == 3:
-            if self.game_hwnd:
-                win32gui.SendMessage(self.game_hwnd, win32con.WM_CLOSE, 0, 0)
-            else:
-                self.logger.warn('home未获取窗口句柄，无法关闭游戏')
-
-    def set_checkbox_enable(self, enable: bool):
-        for checkbox in self.findChildren(CheckBox):
-            checkbox.setEnabled(enable)
-
-    def set_current_index(self, index):
-        try:
-            self.TitleLabel_setting.setText("设置-" + self.setting_name_list[index])
-            self.PopUpAniStackedWidget.setCurrentIndex(index)
-        except Exception as e:
-            self.logger.error(e)
-
-    def save_changed(self, widget):
-        # logger.debug(f"触发save_changed:{widget.objectName()}")
-        # 当与配置相关的控件状态改变时调用此函数保存配置
-        if isinstance(widget, CheckBox):
-            config.set(getattr(config, widget.objectName(), None), widget.isChecked())
-            if widget.objectName() == 'CheckBox_is_use_power':
-                self.ComboBox_power_day.setEnabled(widget.isChecked())
-            elif widget.objectName() == 'CheckBox_open_game_directly':
-                self.PushButton_select_directory.setEnabled(widget.isChecked())
-        elif isinstance(widget, ComboBox):
-            config.set(getattr(config, widget.objectName(), None), widget.currentIndex())
-        elif isinstance(widget, LineEdit):
-            # 对坐标进行数据转换处理
-            if 'x1' in widget.objectName() or 'x2' in widget.objectName() or 'y1' in widget.objectName() or 'y2' in widget.objectName():
-                config.set(getattr(config, widget.objectName(), None), int(widget.text()))
-            else:
-                config.set(getattr(config, widget.objectName(), None), widget.text())
-
-    def save_item_changed(self, index, check_state):
-        # print(index, check_state)
-        config.set(getattr(config, f"item_person_{index}", None), False if check_state == 0 else True)
-
-    def save_item2_changed(self, index, check_state):
-        # print(index, check_state)
-        config.set(getattr(config, f"item_weapon_{index}", None), False if check_state == 0 else True)
-
-    def get_time_difference(self, date_due: str):
-        """
-        通过给入终止时间获取剩余时间差和时间百分比
-        :param date_due: 持续时间，格式'03.06-04.17'
-        :return:如果活动过期，则返回None,否则返回时间差，剩余百分比
-        """
-        current_year = datetime.now().year
-        start_time = datetime.strptime(f"{current_year}.{date_due.split('-')[0]}", "%Y.%m.%d")
-        end_time = datetime.strptime(f"{current_year}.{date_due.split('-')[1]}", "%Y.%m.%d")
-        if end_time.month < start_time.month:
-            end_time = datetime.strptime(f"{current_year + 1}.{date_due.split('-')[1]}", "%Y.%m.%d")
-        # 获取当前日期和时间
-        now = datetime.now()
-
-        total_difference = end_time - start_time
-        total_day = total_difference.days + 1
-        if now < start_time:
-            # 将当前日期替换成开始日期
-            now = start_time
-        time_difference = end_time - now
-        days_remaining = time_difference.days + 1
-        if days_remaining < 0:
-            return 0, 0
-
-        return days_remaining, (days_remaining / total_day) * 100, days_remaining == total_day
-
-    def get_tips(self, url=None):
-        if url:
-            tips_dic = get_date_from_api(url)
-            if "error" in tips_dic.keys():
-                logger.error(tips_dic["error"])
-                return
-            config.set(config.date_tip, tips_dic)
-        else:
-            if not config.date_tip.value:
-                InfoBar.error(
-                    title='活动日程更新失败',
-                    content=f"本地没有存储信息且未获取到url",
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP_RIGHT,
-                    duration=2000,
-                    parent=self
-                )
-                return
-            tips_dic = copy.deepcopy(config.date_tip.value)
-        if config.isLog.value:
-            logger.info("获取活动日程成功")
-        for key, value in tips_dic.items():
-            tips_dic[key] = self.get_time_difference(value)
-
-        index = 0
-        items_list = []
-        try:
-            for key, value in tips_dic.items():
-                if self.SimpleCardWidget_tips.findChild(BodyLabel, name=f"BodyLabel_tip_{index + 1}"):
-                    BodyLabel_tip = self.SimpleCardWidget_tips.findChild(BodyLabel, name=f"BodyLabel_tip_{index + 1}")
-                else:
-                    # 创建label
-                    BodyLabel_tip = BodyLabel(self.scrollAreaWidgetContents_tips)
-                    BodyLabel_tip.setObjectName(f"BodyLabel_tip_{index + 1}")
-                if self.SimpleCardWidget_tips.findChild(ProgressBar, name=f"ProgressBar_tip{index + 1}"):
-                    ProgressBar_tip = self.SimpleCardWidget_tips.findChild(ProgressBar,
-                                                                           name=f"ProgressBar_tip{index + 1}")
-                else:
-                    # 创建进度条
-                    ProgressBar_tip = ProgressBar(self.scrollAreaWidgetContents_tips)
-                    ProgressBar_tip.setObjectName(f"ProgressBar_tip{index + 1}")
-                if value[0] == 0:
-                    BodyLabel_tip.setText(f"{key}已结束")
-                else:
-                    if value[2]:
-                        BodyLabel_tip.setText(f"{key}未开始")
-                    else:
-                        BodyLabel_tip.setText(f"{key}剩余：{value[0]}天")
-                ProgressBar_tip.setValue(int(value[1]))
-                items_list.append([BodyLabel_tip, ProgressBar_tip, value[1]])
-
-                index += 1
-            items_list.sort(key=lambda x: x[2])
-            for i in range(len(items_list)):
-                self.gridLayout_tips.addWidget(items_list[i][0], i + 1, 0, 1, 1)
-                self.gridLayout_tips.addWidget(items_list[i][1], i + 1, 1, 1, 1)
-
-        except Exception as e:
-            logger.error(f"更新控件出错：{e}")
 
     def closeEvent(self, event):
+        self.window_probe.cancel()
         # 恢复原始标准输出
         sys.stdout = original_stdout
         sys.stderr = original_stderr

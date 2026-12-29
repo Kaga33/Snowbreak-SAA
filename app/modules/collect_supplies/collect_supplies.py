@@ -1,323 +1,451 @@
 import time
-from datetime import datetime
 
 from app.common.config import config
-from app.common.data_models import parse_config_update_data
-from app.common.utils import get_cloudflare_data
+from app.common.confirmation import ConfirmationInterrupted, raw_ocr, unique_button
+from app.common.screen_labels import crop, positioned_labels
 from app.modules.automation.timer import Timer
+
+# 以 1920×1080 客户区为基准。标题、选项和操作按钮不能混用。
+FRIENDS_HEADER = (8 / 1920, 2 / 1080, 168 / 1920, 80 / 1080)
+FRIENDS_SIDEBAR = (0, 95, 270, 520)
+MY_FRIENDS = (39 / 1920, 96 / 1080, 219 / 1920, 176 / 1080)
+FRIEND_BUTTON = (1687 / 1920, 990 / 1080, 1894 / 1920, 1073 / 1080)
+STATION_ENTRY = (118 / 1920, 531 / 1080, 254 / 1920, 611 / 1080)
+OLD_STATION = (0, 398 / 1080, 104 / 1920, 500 / 1080)
+
+
+def _friends_sidebar(auto):
+    """4K 的页头可能读错。只在同一帧左栏的三项文字和位置都正确时认可此布局。"""
+    rows = auto.read_text_from_crop(crop=crop(FRIENDS_SIDEBAR), is_log=False)
+    anchors = {"我的好友": (122, 138), "好友申请": (122, 250), "黑名单": (106, 475)}
+    seen = set()
+    try:
+        width, height = round(1920 / auto.scale_x), round(1080 / auto.scale_y)
+        if height < 360 or abs(width / height - 16 / 9) > .02:
+            return False
+        for label, score, x, y in positioned_labels(rows, FRIENDS_SIDEBAR, width, height):
+            if label not in anchors:
+                continue
+            cx, cy = anchors[label]
+            if label in seen or not .9 <= score <= 1 or abs(x - cx) > 32 or abs(y - cy) > 21:
+                return False
+            seen.add(label)
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return False
+    return seen == anchors.keys()
+
+
+def normalize_codes(values):
+    """只接收逐行导入的字符串，去空、去重并保留输入顺序和大小写。"""
+    if not isinstance(values, (list, tuple)):
+        return []
+    codes = (value.strip() for value in values if isinstance(value, str))
+    return list(dict.fromkeys(code for code in codes if code and len(code.splitlines()) == 1))
 
 
 class CollectSuppliesModule:
+    free_only = False
+
     def __init__(self, auto, logger):
         self.auto = auto
         self.logger = logger
         self.is_log = False
-        super().__init__()
+        self.report_detail = ""
+        self.friend_note = ""
+        self.station_note = ""
+        self._lost_screen = False
 
     def run(self):
         self.is_log = config.isLog.value
-        # 确保在主页面
-        self.auto.back_to_home()
+        self._lost_screen = False
+        self.friend_note = ""
+        self.station_note = ""
+        self.report_detail = "检查游戏主页时中断"
+        steps = []
+        if self.free_only:
+            # 纯领取不会登录或尝试用 Esc 关闭用户当前的界面。
+            if self.auto.take_screenshot() is None or not self.auto.is_home():
+                self.report_detail = "请先进入游戏主页，再开始纯领取"
+                self.logger.warning(self.report_detail)
+                return False
+        else:
+            optional = (
+                (config.CheckBox_mail, "邮箱", self.receive_mail),
+                (config.CheckBox_fish_bait, "鱼饵", self.receive_fish_bait),
+                (config.CheckBox_dormitory, "宿舍", self.receive_dormitory),
+                (config.CheckBox_redeem_code, "兑换码", self.redeem_code),
+            )
+            steps.extend((name, step) for option, name, step in optional if option.value is True)
+            try:
+                if not self.auto.back_to_home():
+                    self.report_detail = "未能确认游戏主页"
+                    return False
+            except TimeoutError:
+                self.report_detail = "未能确认游戏主页"
+                raise
+        steps.extend((("好友体力", self.friends_power), ("供应站", self.station_power)))
+        failed = []
+        for name, step in steps:
+            self.report_detail = f"{name}检查中断"
+            try:
+                completed = step()
+            except ConfirmationInterrupted:
+                self.report_detail = f"{name}核对中断，已停止，请检查当前页面"
+                raise
+            if not completed:
+                if self._lost_screen:
+                    self.report_detail = f"{name}检查时截图失败"
+                    return False
+                failed.append(name)
+            # 子任务超时也必须确认已回到主页。恢复失败或用户停止时不再操作。
+            self.report_detail = f"{name}检查后未能确认主页"
+            if not self.auto.back_to_home():
+                return False
+        if failed:
+            self.report_detail = "、".join(failed) + "未完成"
+        elif self.free_only:
+            self.report_detail = "已检查好友体力" if self.station_note else "已检查好友体力和供应站"
+        else:
+            self.report_detail = f"已检查 {len(steps)} 项"
+        if self.friend_note:
+            self.report_detail += "，" + self.friend_note
+        if self.station_note:
+            self.report_detail += "，" + self.station_note
+        return not failed
 
-        if config.CheckBox_mail.value:
-            self.receive_mail()
-        if config.CheckBox_fish_bait.value:
-            self.receive_fish_bait()
-        if config.CheckBox_dormitory.value:
-            self.receive_dormitory()
-        if config.CheckBox_redeem_code.value:
-            self.redeem_code()
+    def _frames(self, action, seconds=30):
+        """每次循环检查截止时间、更新画面，包含点击后直接 continue 的分支。"""
+        timeout = Timer(seconds).start()
+        while not timeout.reached():
+            if self.auto.take_screenshot() is None:
+                self._lost_screen = True
+                self.logger.error(f"{action}时截图失败")
+                return
+            yield
+            time.sleep(0.3)
+        self.logger.error(f"{action}超时")
 
-        self.friends_power()
-        self.station_power()
+    def _click_position(self, x, y):
+        return self.auto.click_element_with_pos((int(x / self.auto.scale_x), int(y / self.auto.scale_y)))
 
+    @raw_ocr()
     def friends_power(self):
-        timeout = Timer(30).start()
-        while True:
-            self.auto.take_screenshot()
-
-            # 正常退出
-            if self.auto.find_element('感知', 'text', crop=(761 / 1920, 517 / 1080, 1175 / 1920, 563 / 1080),
-                                      is_log=self.is_log):
-                break
-            # 收过体力再进入的情况
-            if self.auto.find_element('好友', 'text',
-                                      crop=(59 / 1920, 112 / 1080, 187 / 1920, 162 / 1080), is_log=self.is_log):
-                if not self.auto.find_element('键收赠', 'text',
-                                              crop=(1722 / 1920, 1012 / 1080, 1858 / 1920, 1055 / 1080),
-                                              is_log=self.is_log):
-                    break
-            if self.auto.click_element('键收赠', 'text', crop=(1722 / 1920, 1012 / 1080, 1858 / 1920, 1055 / 1080),
-                                       is_log=self.is_log):
+        """当前 PC 页头是「好友」，第一行是「我的好友」；只认右下角完整收赠按钮。"""
+        opened = claimed = False
+        pending = absent = 0
+        self.friend_note = ""
+        for _ in self._frames("领取好友体力", seconds=12):
+            if not opened:
+                if self.auto.is_home():
+                    position = (int(330 / self.auto.scale_x), int(486 / self.auto.scale_y))
+                    opened = self.auto.click_element_with_pos(position, action="verified_click")
                 continue
-            # if self.auto.click_element("app/resource/images/collect_supplies/friends.png", "image",
-            #                            crop=(259 / 1920, 448 / 1080, 364 / 1920, 515 / 1080), is_log=self.is_log):
-            #     continue
-            if self.auto.find_element('基地', 'text', crop=(
-                    1598 / 1920, 678 / 1080, 1661 / 1920, 736 / 1080), is_log=self.is_log) and self.auto.find_element(
-                '任务', 'text', crop=(
-                        1452 / 1920, 327 / 1080, 1529 / 1920, 376 / 1080), is_log=self.is_log):
-                self.auto.click_element_with_pos((int(330 / self.auto.scale_x), int(486 / self.auto.scale_y)))
-                time.sleep(0.3)
+            if claimed and self.auto.find_element('感知', 'text', crop=(761 / 1920, 517 / 1080, 1175 / 1920, 563 / 1080),
+                                                  is_log=False):
+                return True
+            current = self.auto.find_element("我的好友", "text", include=False, crop=MY_FRIENDS)
+            if current:
+                if not (self.auto.find_element("好友", "text", include=False, crop=FRIENDS_HEADER)
+                        or _friends_sidebar(self.auto)):
+                    continue
+            elif not self.auto.find_element("好友", "text", include=False, crop=MY_FRIENDS):
                 continue
+            if claimed:
+                # 同一页面可能持续显示收赠按钮。只记录已发送操作，不因按钮未消失重复提交。
+                pending += 1
+                if pending >= 2:
+                    return True
+                continue
+            lines = self.auto.read_text_from_crop(crop=FRIEND_BUTTON, is_log=False)
+            if not unique_button(lines, "一键收赠"):
+                absent += 1
+                if absent < 4:
+                    continue
+                self.friend_note = "好友页未确认一键收赠"
+                return False
+            claimed = self.auto.click_element("一键收赠", "text", include=False, crop=FRIEND_BUTTON,
+                                              action="verified_click", need_ocr=False, is_log=False)
+            if not claimed:
+                self.friend_note = "未能点击一键收赠"
+                return False
+            self.friend_note = "已点好友收赠"
+        if not self._lost_screen:
+            self.friend_note = "好友收赠后未确认页面" if claimed else "未确认好友页，请核对入口"
+        return False
 
-            if timeout.reached():
-                self.logger.error("领取好友体力超时")
-                break
-        self.auto.back_to_home()
-
+    @raw_ocr()
     def station_power(self):
-        confirm_flag = False
-
-        timeout = Timer(30).start()
-        while True:
-            self.auto.take_screenshot()
-
-            # 按正常流程走完的退出情况
-            if confirm_flag:
-                if self.auto.click_element('购买', 'text', crop=(1741 / 2560, 1004 / 1440, 1831 / 2560, 1060 / 1440),
-                                           is_log=self.is_log):
-                    break
-            # 已经领取但重复进入的情况
-            if self.auto.find_element(['限时', '补给箱'], 'text',
-                                      crop=(195 / 1920, 113 / 1080, 325 / 1920, 160 / 1080), is_log=self.is_log):
-                if not self.auto.find_element(["每日", "物资配给箱"], "text",
-                                              crop=(223 / 1920, 625 / 1080, 500 / 1920, 677 / 1080),
-                                              is_log=self.is_log):
-                    break
-            if self.auto.click_element(["每日", "物资配给箱"], "text",
-                                       crop=(223 / 1920, 625 / 1080, 500 / 1920, 677 / 1080),
-                                       is_log=self.is_log):
-                confirm_flag = True
-                time.sleep(1)
-                continue
-            if self.auto.click_element('供应站', 'text', crop=(141 / 1920, 553 / 1080, 229 / 1920, 596 / 1080),
-                                       is_log=self.is_log):
-                continue
-
-            if not self.auto.find_element(["补给"], 'text', crop=(133 / 1920, 44 / 1080, 376 / 1920, 91 / 1080),
-                                          is_log=self.is_log):
-                self.auto.click_element_with_pos((int(47 / self.auto.scale_x), int(448 / self.auto.scale_y)))
-                time.sleep(0.3)
-                continue
-            if timeout.reached():
-                self.logger.error("购买每日物资配给箱超时")
-                break
-        self.auto.back_to_home()
-
-    def receive_mail(self):
-        timeout = Timer(30).start()
-        click_flag = False
-        while True:
-            self.auto.take_screenshot()
-
-            if self.auto.find_element('获得道具', 'text', crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
-                                      is_log=self.is_log):
-                break
-            else:
-                if click_flag:
-                    break
-            if self.auto.click_element('批量领取', 'text', crop=(303 / 1920, 982 / 1080, 462 / 1920, 1028 / 1080),
-                                       is_log=self.is_log):
-                click_flag = True
-                continue
-            # if self.auto.click_element('app/resource/images/collect_supplies/mail.png', 'image',
-            #                            crop=(76 / 1920, 437 / 1080, 151 / 1920, 491 / 1080), is_log=self.is_log):
-            #     continue
-            if self.auto.find_element('基地', 'text', crop=(
-                    1598 / 1920, 678 / 1080, 1661 / 1920, 736 / 1080), is_log=self.is_log) and self.auto.find_element(
-                '任务', 'text', crop=(
-                        1452 / 1920, 327 / 1080, 1529 / 1920, 376 / 1080), is_log=self.is_log):
-                self.auto.click_element_with_pos((int(115 / self.auto.scale_x), int(468 / self.auto.scale_y)))
-                time.sleep(0.3)
-                continue
-
-            if timeout.reached():
-                self.logger.error("领取邮箱资源超时")
-                break
-        self.auto.back_to_home()
-
-    def receive_fish_bait(self):
-        timeout = Timer(30).start()
-        while True:
-            self.auto.take_screenshot()
-
-            if self.auto.find_element('获得道具', 'text', crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
-                                      is_log=self.is_log):
-                break
-            if self.auto.find_element('开拓任务', 'text', crop=(36 / 1920, 103 / 1080, 163 / 1920, 155 / 1080),
-                                      is_log=self.is_log):
-                if not self.auto.click_element('键领取', 'text', crop=(22 / 1920, 965 / 1080, 227 / 1920, 1030 / 1080),
-                                               is_log=self.is_log,
-                                               extract=[(241, 240, 241), 128]):
-                    break
+        """只认同一张每日物资卡片上的免费领取按钮，不打开购买或活动弹窗。"""
+        title = (223 / 1920, 625 / 1080, 500 / 1920, 677 / 1080)
+        button = (223 / 1920, 677 / 1080, 500 / 1920, 785 / 1080)
+        opened = selected = claimed = direct = False
+        missing_title = missing_card = entry_reads = 0
+        self.station_note = ""
+        for _ in self._frames("领取每日物资配给箱"):
+            if not opened:
+                if not self.auto.is_home():
+                    self.logger.warning("未确认主页，已跳过供应站入口")
+                    self.station_note = "未确认主页，跳过供应站"
+                    return True
+                # 当前 PC 主页左下直接写着“供应站”。入口同时完成选页，无需再点左侧菜单。
+                labels = self.auto.read_text_from_crop(crop=STATION_ENTRY, is_log=False)
+                if unique_button(labels, "供应站"):
+                    opened = self.auto.click_element("供应站", "text", include=False, crop=STATION_ENTRY,
+                                                     need_ocr=False, action="verified_click", is_log=False)
+                    if not opened:
+                        self.station_note = "未能打开供应站"
+                        return True
+                    direct = selected = True
+                    title = (206 / 1920, 605 / 1080, 534 / 1920, 680 / 1080)
+                    button = (166 / 1920, 680 / 1080, 568 / 1920, 785 / 1080)
+                elif labels or entry_reads:
+                    # 刚退出好友页时入口文字可能仍在过渡。仅重读一次未完整显示的名称，
+                    # 不点击残缺字样，也不在其消失后改点旧图标。
+                    if (not entry_reads and isinstance(labels, (list, tuple)) and len(labels) == 1
+                            and isinstance(labels[0], (tuple, list)) and len(labels[0]) == 3
+                            and labels[0][0] in ("供应站", "供应", "应站")):
+                        entry_reads += 1
+                        continue
+                    self.station_note = "供应站入口不明确，已跳过"
+                    return True
                 else:
-                    break
-            if self.auto.click_element("开拓目标", "text", crop=(1611 / 1920, 879 / 1080, 1716 / 1920, 919 / 1080),
-                                       is_log=self.is_log):
+                    # 旧版入口只有图标。当前布局漏字时不能盲点旧坐标。
+                    opened = self.auto.click_element("app/resource/images/collect_supplies/supply_station.png",
+                                                     "image", threshold=.9, crop=OLD_STATION, action="verified_click")
+                    if not opened:
+                        self.station_note = "未找到供应站入口，已跳过"
+                        return True
+                continue
+            if claimed and self.auto.find_element('获得道具', 'text', include=False,
+                                                   crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
+                                                   is_log=self.is_log):
+                return True
+            if not self.auto.find_element('补给', 'text', include=False,
+                                          crop=(133 / 1920, 44 / 1080, 376 / 1920, 91 / 1080), is_log=self.is_log):
+                missing_title += 1
+                if not claimed and missing_title >= 5:
+                    self.logger.warning("未确认补给页面，已跳过供应站领取")
+                    self.station_note = "未确认补给页，跳过供应站"
+                    return True
+                continue
+            missing_title = 0
+            if not selected:
+                selected = self.auto.click_element('供应站', 'text', include=False,
+                                                   crop=(141 / 1920, 553 / 1080, 229 / 1920, 596 / 1080),
+                                                   action="verified_click", is_log=self.is_log)
+                if not selected:
+                    self.logger.info("未识别到供应站入口，已跳过每日物资")
+                    self.station_note = "未找到供应站入口"
+                    return True
                 time.sleep(0.5)
                 continue
-            if self.auto.click_element("新星开拓", "text", crop=(0, 758 / 1080, 1, 828 / 1080), is_log=self.is_log):
+            if not claimed and not self.auto.find_element('每日物资配给箱', 'text', include=False, crop=title,
+                                                         is_log=False):
+                missing_card += 1
+                if direct and missing_card < 4:
+                    continue
+                self.logger.info("未识别到每日物资配给箱，已跳过供应站领取")
+                self.station_note = "未找到每日配给箱"
+                return True
+            if self.auto.find_element('已领取', 'text', include=False, crop=button, is_log=self.is_log):
+                self.logger.info("每日物资已领取")
+                self.station_note = "配给箱显示已领取"
+                return True
+            if claimed:
                 continue
-            if self.auto.click_element("特别派遣", "text", crop=(181 / 1920, 468 / 1080, 422 / 1920, 541 / 1080),
-                                       is_log=self.is_log):
-                time.sleep(0.3)
-                continue
-            if self.auto.click_element("战斗", "text", crop=(1510 / 1920, 450 / 1080, 1650 / 1920, 530 / 1080),
-                                       is_log=self.is_log, extract=[(39, 39, 56), 128]):
-                time.sleep(0.3)
-                continue
+            if self.auto.find_element(['购买', '付费'], 'text', crop=button, is_log=self.is_log):
+                self.logger.warning("每日物资区域包含付费提示，已跳过领取")
+                self.station_note = "配给箱含付费提示，已跳过"
+                return True
+            # 按钮里只能有唯一的“免费领取”。币标、金额、额外文字和弱识别均不能点。
+            lines = self.auto.read_text_from_crop(crop=button, is_log=False)
+            if not unique_button(lines, "免费领取"):
+                self.logger.info("未确认唯一的免费领取按钮，已跳过每日物资")
+                self.station_note = "配给箱未确认免费领取，已跳过"
+                return True
+            # 在同一帧、同一裁剪区域使用刚核对过的识别框。
+            claimed = self.auto.click_element('免费领取', 'text', include=False, crop=button,
+                                              need_ocr=False, is_log=False, action="verified_click")
+            if not claimed:
+                self.logger.info("未确认每日物资可以免费领取，已跳过，不执行购买")
+                self.station_note = "未能确认免费按钮，已跳过"
+                return True
+        return False
 
-            if timeout.reached():
-                self.logger.error("领取鱼饵超时")
-                break
-        self.auto.back_to_home()
+    def receive_mail(self):
+        opened = claimed = False
+        for _ in self._frames("领取邮箱资源"):
+            if not opened:
+                if self.auto.is_home():
+                    opened = self._click_position(115, 468)
+                continue
+            if self.auto.find_element('获得道具', 'text', crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
+                                      is_log=self.is_log):
+                return True
+            if claimed or self.auto.find_element(['暂无邮件', '没有可领取'], 'text', is_log=False):
+                return True
+            claimed = self.auto.click_element('批量领取', 'text', include=False,
+                                              crop=(303 / 1920, 982 / 1080, 462 / 1920, 1028 / 1080),
+                                              is_log=self.is_log)
+        return False
+
+    def receive_fish_bait(self):
+        # 页面可默认选中某个标签，但同一入口不在加载期间反复点击。
+        stage = '主页'
+        for _ in self._frames("领取鱼饵"):
+            if stage == '主页':
+                if self.auto.is_home() and self.auto.click_element(
+                        '战斗', 'text', include=False, crop=(1510 / 1920, 450 / 1080, 1650 / 1920, 530 / 1080),
+                        is_log=self.is_log, extract=[(39, 39, 56), 128]):
+                    stage = '战斗'
+                continue
+            if self.auto.find_element('开拓任务', 'text', include=False,
+                                      crop=(36 / 1920, 103 / 1080, 163 / 1920, 155 / 1080), is_log=self.is_log):
+                self.auto.click_element(['一键领取', '键领取'], 'text', include=False,
+                                        crop=(22 / 1920, 965 / 1080, 227 / 1920, 1030 / 1080),
+                                        is_log=self.is_log, extract=[(241, 240, 241), 128])
+                return True
+            if stage == '开拓目标':
+                continue
+            if self.auto.click_element('开拓目标', 'text', include=False,
+                                       crop=(1611 / 1920, 879 / 1080, 1716 / 1920, 919 / 1080), is_log=self.is_log):
+                stage = '开拓目标'
+                continue
+            if stage == '新星开拓':
+                continue
+            if self.auto.click_element('新星开拓', 'text', include=False,
+                                       crop=(0, 758 / 1080, 1, 828 / 1080), is_log=self.is_log):
+                stage = '新星开拓'
+                continue
+            if stage == '战斗' and self.auto.click_element(
+                    '特别派遣', 'text', include=False, crop=(181 / 1920, 468 / 1080, 422 / 1920, 541 / 1080),
+                    is_log=self.is_log):
+                stage = '特别派遣'
+        return False
 
     def receive_dormitory(self):
-        """领取宿舍碎片"""
-        timeout = Timer(30).start()
-        finish_flag = False
-        while True:
-            self.auto.take_screenshot()
-
-            if finish_flag and self.auto.click_element('退出', 'text',
-                                                       crop=(2161 / 2560, 32 / 1440, 2250 / 2560, 94 / 1440),
-                                                       is_log=self.is_log):
-                while self.auto.click_element('退出', 'text',
-                                              crop=(2161 / 2560, 32 / 1440, 2250 / 2560, 94 / 1440),
-                                              is_log=self.is_log):
-                    self.auto.take_screenshot()
-                    time.sleep(1)
-                break
-            if self.auto.click_element('谢谢', 'text', crop=(1138 / 2560, 1075 / 1440, 1418 / 2560, 1153 / 1440),
-                                       is_log=self.is_log):
+        """领取宿舍碎片。收取和退出各点一次，等新画面确认，所有阶段共用同一个超时。"""
+        opened = collected = finished = exiting = False
+        for _ in self._frames("领取宿舍拼图"):
+            if not opened:
+                if self.auto.is_home():
+                    opened = self.auto.click_element('基地', 'text', include=False,
+                                                     crop=(2130 / 2560, 913 / 1440, 2217 / 2560, 977 / 1440),
+                                                     is_log=self.is_log)
+                continue
+            if finished:
+                if self.auto.is_home():
+                    return True
+                if not exiting:
+                    exiting = self.auto.click_element('退出', 'text', include=False,
+                                                      crop=(2161 / 2560, 32 / 1440, 2250 / 2560, 94 / 1440),
+                                                      is_log=self.is_log)
+                continue
+            if self.auto.click_element('谢谢', 'text', include=False,
+                                       crop=(1138 / 2560, 1075 / 1440, 1418 / 2560, 1153 / 1440), is_log=self.is_log):
                 time.sleep(0.3)
-                finish_flag = True
                 self.auto.press_key('esc')
+                finished = True
                 continue
-            if self.auto.click_element('键收取', 'text', crop=(1845 / 2560, 983 / 1440, 2073 / 2560, 1061 / 1440),
-                                       is_log=self.is_log):
-                time.sleep(1.5)
-                self.auto.take_screenshot()
-                # 无法获取时
-                if self.auto.find_element(['已经', '上线', '断片'], 'text',
-                                          crop=(979 / 2560, 687 / 1440, 1592 / 2560, 750 / 1440),
-                                          is_log=self.is_log):
-                    finish_flag = True
-                    continue
-                time.sleep(3)
+            if collected:
+                finished = bool(self.auto.find_element(['已经', '上线', '上限', '断片'], 'text',
+                                                       crop=(979 / 2560, 687 / 1440, 1592 / 2560, 750 / 1440),
+                                                       is_log=self.is_log))
                 continue
-            if self.auto.click_element('基地', 'text', crop=(2130 / 2560, 913 / 1440, 2217 / 2560, 977 / 1440),
-                                       is_log=self.is_log):
-                time.sleep(3)
-                continue
-            if self.auto.find_element('Esc', 'text', crop=(57 / 2560, 117 / 1440, 127 / 2560, 157 / 1440),
-                                      is_log=self.is_log) or self.auto.find_element('Enter', 'text', crop=(
-                    9 / 2560, 1377 / 1440, 130 / 2560, 1431 / 1440), is_log=self.is_log):
-                self.auto.press_key('esc')
-                continue
-            if self.auto.click_element(['剩', '剩余'], 'text',
-                                       crop=(2072 / 2560, 1372 / 1440, 2150 / 2560, 1418 / 1440),
-                                       is_log=self.is_log):
+            if self.auto.click_element(['一键收取', '键收取'], 'text', include=False,
+                                       crop=(1845 / 2560, 983 / 1440, 2073 / 2560, 1061 / 1440), is_log=self.is_log):
+                collected = True
                 time.sleep(1)
                 continue
-            if timeout.reached():
-                self.logger.error("领取宿舍拼图超时")
-                break
-
-        self.auto.back_to_home()
+            if (self.auto.find_element('Esc', 'text', crop=(57 / 2560, 117 / 1440, 127 / 2560, 157 / 1440),
+                                       is_log=self.is_log)
+                    or self.auto.find_element('Enter', 'text', crop=(9 / 2560, 1377 / 1440, 130 / 2560, 1431 / 1440),
+                                              is_log=self.is_log)):
+                self.auto.press_key('esc')
+                continue
+            self.auto.click_element(['剩', '剩余'], 'text',
+                                    crop=(2072 / 2560, 1372 / 1440, 2150 / 2560, 1418 / 1440), is_log=self.is_log)
+        return False
 
     def redeem_code(self):
-        """领取兑换码"""
-        def get_codes():
-            """提取还在有效期内的兑换码"""
-            active_codes = []
+        """仅使用手动导入的兑换码。兑换界面的 OCR 详情不得写入日志。"""
+        used = normalize_codes(config.used_codes.value)
+        codes = [code for code in normalize_codes(config.import_codes.value) if code not in used]
+        if not codes:
+            self.logger.info("没有待提交的手动导入兑换码")
+            return True
 
-            # 检查配置数据是否存在且格式正确
-            config_data = parse_config_update_data(config.update_data.value)
-            if not config_data:
-                self.logger.warning("配置数据为空或格式不正确，无法获取兑换码")
-                return active_codes
+        frames = self._frames("提交兑换码", 120)
+        for index, code in enumerate(codes):
+            # 切换到下一项前先关闭旧弹窗，避免在同一输入框追加第二个码。
+            if index and not self.auto.back_to_home():
+                return False
+            if not self._redeem_one(code, frames):
+                return False
+            used.append(code)
+            config.set(config.used_codes, used.copy())
+        self.logger.info(f"已处理全部 {len(codes)} 个手动导入兑换码")
+        return True
 
-            used_codes = config.used_codes.value or []  # 确保不为None
-
-            for code in config_data.data.redeemCodes:
-                # 如果没被使用过才加入兑换
-                if code.code not in used_codes:
-                    active_codes.append(code.code)
-            import_codes = config.import_codes.value or []  # 确保不为None
-            # 加入用户导入
-            for code in import_codes:
-                if code not in used_codes:
-                    active_codes.append(code)
-            return active_codes
-
-        codes = get_codes()
-
-        if not codes or len(codes) == 0:
-            self.logger.info("没有需要兑换的码")
-            return
-
-        index = 0
-        timeout = Timer(120).start()
-        while True:
-            self.auto.take_screenshot()
-
-            # if self.auto.find_element("成功",'text',crop=(733/1920,473/1080,1182/1920,570/1080)):
-            #     pass
-
-            if self.auto.find_element(['礼品', '兑换'], 'text', crop=(823 / 1920, 294 / 1080, 1105 / 1920, 409 / 1080),
-                                      is_log=self.is_log):
-                self.logger.info("开始兑换 " + codes[index])
-                # 点击 文本框
-                self.auto.click_element_with_pos((int(960 / self.auto.scale_x), int(506 / self.auto.scale_y)))
-                # 输入兑换码
-                self.auto.type_string(codes[index])
-                # 确定
-                self.auto.click_element_with_pos((int(1417 / self.auto.scale_x), int(765 / self.auto.scale_y)))
-                # 判断是否触发频繁操作，触发就退出
-                time.sleep(2)
-                self.auto.take_screenshot()
-                if self.auto.click_element(['频繁'], 'text',
-                                           crop=(982 / 2560, 664 / 1440, 1593 / 2560, 768 / 1440),
-                                           is_log=self.is_log):
-                    break
-                # 加入已使用的兑换码列表
-                old_used_codes = config.used_codes.value or []
-                new_used_codes = old_used_codes.copy()
-                new_used_codes.append(codes[index])
-                config.set(config.used_codes, new_used_codes)
-                index += 1
-                time.sleep(1)
+    def _redeem_one(self, code, frames):
+        stage = '主页'
+        response_timeout = Timer(10)
+        result = (733 / 1920, 473 / 1080, 1182 / 1920, 570 / 1080)
+        for _ in frames:
+            if stage == '主页':
+                if self.auto.is_home() and self._click_position(1864, 33):
+                    stage = '设置'
+                continue
+            if stage == '设置':
+                if self.auto.find_element('游戏性设置', 'text', include=False,
+                                          crop=(305 / 1920, 23 / 1080, 586 / 1920, 131 / 1080)):
+                    if self._click_position(160, 760):
+                        stage = '兑换入口'
+                elif self.auto.find_element('其他设置', 'text', include=False,
+                                            crop=(305 / 1920, 23 / 1080, 586 / 1920, 131 / 1080)):
+                    stage = '兑换入口'
+                continue
+            if stage == '兑换入口':
+                other_settings = self.auto.find_element('其他设置', 'text', include=False,
+                                                        crop=(305 / 1920, 23 / 1080, 586 / 1920, 131 / 1080))
+                targets = ['前往兑换', '兑换', '前往'] if other_settings else ['前往兑换']
+                if self.auto.click_element(targets, 'text', include=False,
+                                           crop=(1573 / 1920, 568 / 1080, 1793 / 1920, 660 / 1080)):
+                    stage = '输入'
                 continue
 
-            if index >= len(codes):
-                self.logger.info("兑换码已全部兑换")
-                self.auto.press_key('esc')
-                break
-            if self.auto.click_element(['前往', '兑换'], 'text',
-                                       crop=(1573 / 1920, 568 / 1080, 1793 / 1920, 660 / 1080),
-                                       is_log=self.is_log):
-                time.sleep(0.7)
+            if self.auto.find_element('频繁', 'text', crop=result):
+                self.logger.warning("兑换操作频繁，已停止本轮提交，未将当前码标记为已使用")
+                return False
+            if stage == '等待结果':
+                if self.auto.find_element(['无效', '过期', '失效', '错误', '失败'], 'text', crop=result):
+                    self.logger.warning("兑换未成功，已停止提交，请检查手动导入的兑换码")
+                    return False
+                if (self.auto.find_element(['兑换成功', '已兑换', '已使用'], 'text', crop=result)
+                        or self.auto.find_element('获得道具', 'text', include=False,
+                                                  crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080))):
+                    return True
+                if response_timeout.reached():
+                    self.logger.error("未识别到兑换结果，已停止提交，不重复输入")
+                    return False
                 continue
 
-            if self.auto.find_element('游戏性设置', 'text', crop=(305 / 1920, 23 / 1080, 586 / 1920, 131 / 1080),
-                                      is_log=self.is_log):
-                # 固定坐标点“其他设置”
-                self.auto.click_element_with_pos((int(160 / self.auto.scale_x), int(760 / self.auto.scale_y)))
-                time.sleep(0.3)
+            if not self.auto.find_element(['礼品兑换', '兑换礼品', '兑换码', '礼包兑换', '兑换'], 'text',
+                                          include=False, crop=(823 / 1920, 294 / 1080, 1105 / 1920, 409 / 1080)):
                 continue
-
-            if self.auto.find_element('基地', 'text', crop=(
-                    1598 / 1920, 678 / 1080, 1661 / 1920, 736 / 1080), is_log=self.is_log) and self.auto.find_element(
-                '任务', 'text', crop=(
-                        1452 / 1920, 327 / 1080, 1529 / 1920, 376 / 1080), is_log=self.is_log):
-                # 点击右上角齿轮
-                self.auto.click_element_with_pos((int(1864 / self.auto.scale_x), int(33 / self.auto.scale_y)))
-                time.sleep(0.3)
+            if stage == '输入':
+                if self._click_position(960, 506):
+                    self.auto.type_string(code)
+                    stage = '提交'
                 continue
+            if self.auto.click_element(['确定', '确认'], 'text', include=False,
+                                       crop=(1290 / 1920, 714 / 1080, 1545 / 1920, 812 / 1080)):
+                stage = '等待结果'
+                response_timeout.start()
+        return False
 
-            if timeout.reached():
-                self.logger.error("兑换兑换码超时")
-                break
-        self.auto.back_to_home()
+
+class FreeSuppliesModule(CollectSuppliesModule):
+    """纯领取固定清单，不读取或改写自定义的可选项。"""
+
+    free_only = True

@@ -1,11 +1,11 @@
 import json
 import os
-import sys
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QTableWidgetItem
 from qfluentwidgets import InfoBar, InfoBarPosition
 
+from app.common.setting import CONFIG_FOLDER
 from app.common.style_sheet import StyleSheet
 from app.ui.ocr_replacement_table import Ui_ocrtable
 
@@ -52,16 +52,8 @@ class OcrReplacementTable(QFrame, Ui_ocrtable):
         self.TableWidget_ocr_table.cellDoubleClicked.connect(self.enter_cell)
 
     def get_json_path(self):
-        """获取JSON文件的绝对路径"""
-        # 获取可执行文件所在目录
-        base_dir = os.path.dirname(sys.executable)
-        # 组合完整路径
-        json_path = os.path.join(base_dir, "AppData", "ocr_replacements.json")
-
-        # 如果AppData目录不存在则创建
-        os.makedirs(os.path.dirname(json_path), exist_ok=True)
-        # print(json_path)
-        return json_path
+        """与 OCR 加载器使用同一个文件，源码运行时也不写到 Python 解释器目录。"""
+        return str(CONFIG_FOLDER / "ocr_replacements.json")
 
     def enter_cell(self, row, col):
         self.old_type = 'direct' if self.TableWidget_ocr_table.item(row, 0).text() == "直接替换" else 'conditional'

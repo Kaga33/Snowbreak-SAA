@@ -22,25 +22,25 @@ class Timer:
         :return:
         """
         if not self.started():
-            self._current = time.time()
+            self._current = time.monotonic()
             self._reach_count = 0
         return self
 
     def current(self):
         """返回当前经过了多久的时间间隔"""
         if self.started():
-            return time.time() - self._current
+            return time.monotonic() - self._current
         else:
             return 0.
 
     def reached(self):
         self._reach_count += 1
         # 返回是否大于时间限制且达到次数是否达标的bool
-        return time.time() - self._current > self.limit and self._reach_count > self.count
+        return time.monotonic() - self._current > self.limit and self._reach_count > self.count
 
     def reset(self):
         """重置计时"""
-        self._current = time.time()
+        self._current = time.monotonic()
         self._reach_count = 0
         return self
 
@@ -67,7 +67,7 @@ class Timer:
         等待一段时间到计时器到计时结束，等待时间会根据limit自动计算
         假如limit=0.3秒，截图耗时 50ms 处理耗时 10ms，会 sleep 240ms 再进行下一次截图
         """
-        diff = self._current + self.limit - time.time()
+        diff = self._current + self.limit - time.monotonic()
         if diff > 0:
             time.sleep(diff)
 

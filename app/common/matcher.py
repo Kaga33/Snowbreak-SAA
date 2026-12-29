@@ -39,14 +39,6 @@ class Matcher:
                     # print("scale_cache.json 文件已加载，数据已赋值给 self.scales。")
                 except Exception as e:
                     print(f"读取 scale_cache.json 文件时出错: {e}")
-        else:
-            if os.path.exists(file_path):
-                try:
-                    # 删除文件
-                    os.remove(file_path)
-                    # print("scale_cache.json 文件已成功删除。")
-                except Exception as e:
-                    print(f"删除 scale_cache.json 文件时出错: {e}")
 
     def save_scale_cache(self):
         # 定义文件路径
@@ -84,11 +76,7 @@ class Matcher:
         resized = cv2.resize(target, (resized_w, resized_h))
 
         # 模板匹配（使用归一化相关系数法）
-        result = cv2.matchTemplate(
-            resized,
-            template,
-            cv2.TM_CCOEFF_NORMED,
-            mask=mask)
+        result = ImageUtils.template_scores(resized, template, cv2.TM_CCOEFF_NORMED, mask)
 
         # 获取所有超过阈值的匹配位置
         loc = np.where(result >= self.match_threshold)
@@ -114,10 +102,9 @@ class Matcher:
 
     def match(self, template_path: str, target: cv2.typing.MatLike):
         template = cv2.imread(template_path, cv2.IMREAD_UNCHANGED)
-        if template.shape[-1] == 4:
-            mask = template[:, :, 3]  # 提取alpha通道
-        else:
-            mask = None
+        if template is None:
+            raise ValueError(f"读取图片失败：{template_path}")
+        mask = ImageUtils.get_template_mask(template)
 
         # 预处理：锐化 + 边缘增强
         kernel = np.array([[-1, -1, -1], [-1, 9, -1], [-1, -1, -1]])
@@ -193,29 +180,3 @@ class Matcher:
 
 
 matcher = Matcher()
-# 使用示例
-# if __name__ == "__main__":
-#     from time import time
-#
-#     matcher = Matcher()
-#     orig_target = cv2.imread("C:/Users/laozhu/Desktop/test/PixPin_2025-02-28_16-05-00.png")
-#     start = time()
-#     matches = matcher.match("../resource/images/water_bomb/hp.png", orig_target)
-#     print(time() - start)
-#     print(matcher.scales)
-#     print(f"找到 {len(matches)} 个有效匹配：")
-#     for idx, (x, y, w, h, conf) in enumerate(matches):
-#         cv2.rectangle(orig_target,
-#                       (x, y),
-#                       (x + w, y + h),
-#                       (0, 255, 0), 2)
-#         text = f"{conf:.2f}"
-#         cv2.putText(orig_target, text,
-#                     (x, y - 5),
-#                     cv2.FONT_HERSHEY_SIMPLEX,
-#                     0.5, (0, 255, 0), 2)
-#     # 显示最终结果
-#     cv2.namedWindow("results")
-#     cv2.imshow("results", orig_target)
-#     cv2.waitKey(0)
-#     cv2.destroyAllWindows()

@@ -21,3 +21,14 @@ nuitka-crash-report.xml
 .venv/
 *.pyc
 saa.cmd
+/.local/
+/portraits/
+/.pytest_cache/
+/SnowbreakAutoAssistant-*.zip
+/接手评估.md
+/.ruff_cache/
+/.env
+/.env.*
+*.log
+*.dmp
+/SAA-Daily-*.zip

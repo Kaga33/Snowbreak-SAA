@@ -5,14 +5,12 @@ from pathlib import Path
 import cpufeature
 import cv2
 import numpy as np
-import requests
 import win32api
 import win32con
 import win32gui
-from bs4 import BeautifulSoup
-from requests import Timeout, RequestException
 
 from app.common.config import config
+from app.common.window_status import game_window_title, get_hwnd
 
 
 def random_normal_distribution_int(a, b, n=15):
@@ -87,186 +85,11 @@ def add_noise(image, noise_factor=0.01):
     return noisy_image
 
 
-def enumerate_child_windows(parent_hwnd):
-    def callback(handle, windows):
-        windows.append(handle)
-        return True
-
-    child_windows = []
-    win32gui.EnumChildWindows(parent_hwnd, callback, child_windows)
-    return child_windows
-
-
-def get_hwnd(window_title, window_class):
-    """根据传入的窗口名和类型确定可操作的句柄"""
-    hwnd = win32gui.FindWindow(None, window_title)
-    handle_list = []
-    if hwnd:
-        handle_list.append(hwnd)
-        handle_list.extend(enumerate_child_windows(hwnd))
-        for handle in handle_list:
-            class_name = win32gui.GetClassName(handle)
-            if class_name == window_class:
-                # 找到需要的窗口句柄
-                return handle
-    return None
-
-
-def fetch_url(url: str, timeout: float = None, encoding: str = None):
-    """
-    通用网络请求函数
-
-    参数:
-        url: 请求的URL
-        timeout: 超时时间（秒）
-        encoding: 手动指定的编码格式
-
-    返回:
-        成功: requests.Response 对象
-        失败: 包含错误信息的字典
-    """
-    headers = {
-        'User-Agent': "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                      "AppleWebKit/537.36 (KHTML, like Gecko) "
-                      "Chrome/134.0.0.0 Safari/537.36"
-    }
-    port = config.update_proxies.value
-    proxies = {
-        "http": f"http://127.0.0.1:{port}",
-        "https": f"http://127.0.0.1:{port}"
-    } if port else None
-
-    try:
-        response = requests.get(
-            url,
-            headers=headers,
-            timeout=timeout,
-            proxies=proxies
-        )
-        if encoding:
-            response.encoding = encoding
-        return response
-    except Timeout:
-        return {"error": f"⚠️ 连接超时，请检查网络是否能连接 {url}"}
-    except RequestException as e:
-        return {"error": f"🔌 网络请求 {url} 失败: {e}"}
-    except Exception as e:
-        return {"error": f"❌ 请求 {url} 发生未知错误: {e}"}
-
-
-def get_date_from_api(url=None):
-    """
-    获取具体的活动日期
-    :param url: 尘白官网的内容api接口链接
-    :return: {'爆爆菜园': '07.17-08.21', '噬神斗场': '07.10-08.07', '禁区协议': '07.28-08.11', '激战智域': '08.04-08.18', '勇者游戏': '08.07-08.21', '青之迷狂': '07.10-08.21', '奇迹诺言': '07.24-08.21', '铭心指任': '07.10-08.21', '风行影随': '07.31-08.21'}
-    """
-
-    def format_date(date_str):
-        """格式化日期字符串为 MM.DD 格式"""
-        parts = date_str.split('月')
-        month = parts[0].zfill(2)
-        day = parts[1].replace('日', '').zfill(2)
-        return f"{month}.{day}"
-
-    # url = 'https://www.cbjq.com/api.php?op=search_api&action=get_article_detail&catid=7131&id=282'
-    API_URL = url
-    response = fetch_url(API_URL, timeout=3, encoding='utf-8')
-
-    if isinstance(response, dict):  # 错误处理
-        return response
-    if response.status_code != 200:
-        return {"error": f"请求失败，状态码: {response.status_code}"}
-
-    try:
-        data = response.json()
-        content_html = data["data"][0]["content"]
-    except (KeyError, IndexError, ValueError) as e:
-        return {"error": f"❌ 解析JSON数据失败: {e}"}
-
-    soup = BeautifulSoup(content_html, 'html.parser')
-    paragraphs = soup.find_all('p')
-    result_dict = {}
-    current_index = 0
-    while current_index < len(paragraphs):
-        p = paragraphs[current_index]
-        text = p.get_text(strip=True)
-        # print(text)
-        # 提取角色共鸣,同时还需要判断句号不在句子中，排除干扰
-        if "角色共鸣" in text and "✧" in text and "。" not in text:
-            match = re.search(r"「(.*?)」", text)
-            if match:
-                role_name = match.group(1)
-            else:
-                return {"error": f"未匹配到“角色共鸣”"}
-            current_index += 1
-            time_text = paragraphs[current_index].get_text(strip=True)
-            if "活动时间：" in time_text and "常驻" not in time_text:
-                dates = re.findall(r"\d+月\d+日", time_text)
-                # 检查是否匹配到两个日期
-                if len(dates) >= 2:
-                    start = format_date(dates[0])
-                    end = format_date(dates[1])
-                    result_dict[role_name] = f"{start}-{end}"
-                else:
-                    print(f"警告：角色共鸣时间格式异常: {time_text}")
-                    # 跳过或记录错误
-
-        # 提取活动任务时间
-        elif "【调查清单】活动任务" in text:
-            current_index += 1
-            time_text = paragraphs[current_index].get_text(strip=True)
-            if "常驻" not in time_text:
-                dates = re.findall(r"\d+月\d+日", time_text)
-                if len(dates) >= 2:
-                    start = format_date(dates[0])
-                    end = format_date(dates[1])
-                    result_dict["调查清单"] = f"{start}-{end}"
-                else:
-                    print(f"警告：调查清单时间格式异常: {time_text}")
-
-        # 提取挑战玩法
-        elif "挑战玩法" in text and "✧" in text:
-            challenge_name = re.search(r"【(.*?)】", text).group(1)
-            time_text = ''
-            while "活动时间" not in time_text:
-                current_index += 1
-                time_text = paragraphs[current_index].get_text(strip=True)
-            if "常驻" not in time_text:
-                dates = re.findall(r"\d+月\d+日", time_text)
-                if len(dates) >= 2:
-                    start = format_date(dates[0])
-                    end = format_date(dates[1])
-                    result_dict[challenge_name] = f"{start}-{end}"
-                else:
-                    print(f"警告：挑战玩法时间格式异常: {time_text}")
-
-        elif "趣味玩法" in text and "✧" in text:
-            play_name = re.search(r"【(.*?)】", text).group(1)
-            current_index += 1
-            time_text = paragraphs[current_index].get_text(strip=True)
-            if "常驻" not in time_text:
-                dates = re.findall(r"\d+月\d+日", time_text)
-                if len(dates) >= 2:
-                    start = format_date(dates[0])
-                    end = format_date(dates[1])
-                    result_dict[play_name] = f"{start}-{end}"
-                else:
-                    # print(f"警告：趣味玩法时间格式异常: {time_text}")
-                    pass
-
-        current_index += 1
-
-    if len(result_dict) != 0:
-        return result_dict
-    else:
-        return {"error": f"未匹配到任何活动。检查 {url} 是否正确"}
-
-
 def cpu_support_avx2():
     """
     判断 CPU 是否支持 AVX2 指令集。
     """
-    config.set(config.cpu_support_avx2, cpufeature.CPUFeature["AVX2"])
+    config.set(config.cpu_support_avx2, cpufeature.CPUFeature["AVX2"], save=False)
     return cpufeature.CPUFeature["AVX2"]
 
 
@@ -308,45 +131,6 @@ def get_hsv(target_rgb):
 
     print(f"Lower HSV: {lower_color}")
     print(f"Upper HSV: {upper_color}")
-
-
-def get_gitee_text(text_path: str):
-    """
-        从Gitee获取文本文件并按行返回内容
-
-        参数:
-            text_path: 文件在仓库中的路径 (如: "requirements.txt")
-
-        返回:
-            成功: 包含每行文本的列表
-            失败: None
-    """
-    url = f"https://gitee.com/laozhu520/auto_chenbai/raw/main/{text_path}"
-    response = fetch_url(url, timeout=3)
-
-    if isinstance(response, dict):  # 错误处理
-        return response
-    if response.status_code != 200:
-        print(f"请求失败，状态码: {response.status_code}")
-        return None
-
-    # 自动检测编码并处理文本
-    response.encoding = response.apparent_encoding
-    return response.text.splitlines()
-
-
-def get_cloudflare_data():
-    """从cloudflare上获取数据"""
-    url = "https://saapanel.netlify.app/api/config"
-    response = fetch_url(url)
-    if isinstance(response, dict):
-        return response
-    if response.status_code != 200:
-        return {"error": f"请求失败，状态码: {response.status_code}"}
-    try:
-        return response.json()
-    except Exception as e:
-        return {"error": f"解析JSON失败: {e}"}
 
 
 def get_start_arguments(start_path, start_model, exe_path: str = None):
@@ -473,13 +257,8 @@ def has_folder_in_path(path, dir_name):
 
 
 def is_exist_snowbreak():
-    if config.server_interface.value != 2:
-        game_name = '尘白禁区'
-        game_class = 'UnrealWindow'
-    else:
-        game_name = 'Snowbreak: Containment Zone'  # 国际服
-        game_class = 'UnrealWindow'
-    return get_hwnd(game_name, game_class)
+    title = game_window_title(config.server_interface.value)
+    return get_hwnd(title, "UnrealWindow") if title else None
 
 
 def get_local_version(file_path="update_data.txt"):
@@ -509,11 +288,3 @@ def get_local_version(file_path="update_data.txt"):
     except Exception as e:
         print(f"读取文件时出错: {str(e)}")
         return None
-
-
-if __name__ == "__main__":
-    # get_hsv((124, 174, 235))
-    # get_hsv((112, 165, 238))
-    # get_hsv((205, 202, 95))
-    # get_hsv((209,207, 96))
-    get_cloudflare_data()

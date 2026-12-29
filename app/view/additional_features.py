@@ -7,10 +7,10 @@ import numpy as np
 from PyQt5.QtCore import QRect
 from PyQt5.QtGui import QPainter, QColor, QPixmap
 from PyQt5.QtWidgets import QFrame, QWidget, QLabel
-from fuzzywuzzy import process
 from qfluentwidgets import SpinBox, CheckBox, ComboBox, LineEdit, Slider
 
 from app.common.config import config
+from app.modules.fishing.key_match import match_key
 from app.common.logger import original_stdout, original_stderr
 from app.common.signal_bus import signalBus
 from app.common.style_sheet import StyleSheet
@@ -103,7 +103,7 @@ class Additional(QFrame, Ui_additional_features, BaseInterface):
             "### 提示\n* 为实现纯后台，现已不支持鼠标侧键\n* 钓鱼角色选择分析员，否则无法正常工作\n* 根据游戏右下角手动设置好抛竿按键、钓鱼次数和鱼饵类型后再点开始\n* 珍奇钓鱼点每天最多钓25次\n* 稀有钓鱼点每天最多钓50次\n* 普通钓鱼点无次数限制\n* 当一个钓鱼点钓完后需要手动移动到下一个钓鱼点，进入钓鱼界面后再启动一次\n* 当黄色块数异常时尝试上面的校准HSV，钓鱼出现圆环时点`校准颜色`，然后点黄色区域\n"
         )
         self.BodyLabel_tip_action.setText(
-            "### 提示\n* 自动完成常规行动，在看板娘页面点击开始\n* 重复刷指定次数实战训练第一关，不消耗体力\n* 用于完成凭证20次常规行动周常任务"
+            "### 提示\n* 自动完成常规行动，在看板娘页面点击开始\n* 重复刷指定次数实战训练第一关，不消耗体力"
         )
         self.BodyLabel_tip_jigsaw.setText(
             "### 提示\n* 本功能只提供解决方案，不自动拼\n* 需要手动输入当前拥有的各个拼图数量\n* 指定最大方案数越大，耗时越长，但可能会得到一个更优的方案,建议范围10~100\n* 设置过大方案数会产生卡顿\n* 生成的方案不是全局最优，而是目前方案数中的最优\n* 可以尝试降低9,10,11号碎片数量可能得到更优解\n* 当方案数量较少时，则应增加9,10,11号碎片数量"
@@ -434,8 +434,8 @@ class Additional(QFrame, Ui_additional_features, BaseInterface):
     def update_fish_key(self, key):
         # 添加模糊查询
         choices = ["ctrl", "space", "shift"]
-        best_match = process.extractOne(key, choices)
-        if best_match[1] > 60:
+        best_match = match_key(key, choices)
+        if best_match and best_match[1] > 60:
             key = best_match[0]
         self.LineEdit_fish_key.setText(key.lower())
         self.save_changed(self.LineEdit_fish_key)

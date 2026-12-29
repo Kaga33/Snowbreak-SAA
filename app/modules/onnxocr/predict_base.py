@@ -1,22 +1,16 @@
 import onnxruntime
 
 
-class PredictBase(object):
+class PredictBase:
     def __init__(self):
         pass
 
     def get_onnx_session(self, model_dir, use_gpu):
-        # 使用gpu
-        if use_gpu:
-            # providers =[('CUDAExecutionProvider',{"cudnn_conv_algo_search": "DEFAULT"}),'CPUExecutionProvider']
-            providers = ['DmlExecutionProvider', 'CPUExecutionProvider']
-        else:
-            providers = ['CPUExecutionProvider']
-
-        onnx_session = onnxruntime.InferenceSession(model_dir, None, providers=providers)
-
-        # print("providers:", onnxruntime.get_device())
-        return onnx_session
+        # 公开便携包使用 CPU。源码环境只有在实际提供 DirectML 时才选择它。
+        providers = ["CPUExecutionProvider"]
+        if use_gpu and "DmlExecutionProvider" in onnxruntime.get_available_providers():
+            providers.insert(0, "DmlExecutionProvider")
+        return onnxruntime.InferenceSession(model_dir, None, providers=providers)
 
     def get_output_name(self, onnx_session):
         """

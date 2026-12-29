@@ -45,20 +45,28 @@ class ImageUtils:
     def get_template_mask(target):
         """
         读取模板图片，并根据需要生成掩码。
-        :param target: 目标图片路径。
+        :param target: 目标图片路径或已加载的模板数组。
         :return: 如果图片包含透明通道，并且存在部分透明的像素，就返回 mask，即 alpha 通道；否则，返回 None，表示没有生成掩码。
         """
-        template = cv2.imread(target, cv2.IMREAD_UNCHANGED)  # 保留图片的透明通道
+        template = target if isinstance(target, np.ndarray) else cv2.imread(target, cv2.IMREAD_UNCHANGED)
         if template is None:
             raise ValueError(f"读取图片失败：{target}")
 
-        mask = None
-        if template.shape[-1] == 4:  # 检查通道数是否为4（含有透明通道）
-            alpha_channel = template[:, :, 3]
-            if np.any(alpha_channel < 255):  # 检查是否存在非完全透明的像素
-                mask = alpha_channel
+        if template.ndim == 3 and template.shape[2] == 4:
+            alpha = template[:, :, 3]
+            if np.any(alpha < 255):
+                return np.ascontiguousarray(alpha)
+        return None
 
-        return mask
+    @staticmethod
+    def template_scores(image, template, method, mask=None):
+        # OpenCV #26389：带掩码的相关系数匹配在输出为 4 行 1 列时会抛出
+        # cv::arithm_op。仅在此边界多计算一行，并丢弃超出原截图的候选位置。
+        if (mask is not None and method in (cv2.TM_CCOEFF, cv2.TM_CCOEFF_NORMED)
+                and image.shape[:2] == (template.shape[0] + 3, template.shape[1])):
+            padded = cv2.copyMakeBorder(image, 0, 1, 0, 0, cv2.BORDER_REPLICATE)
+            return cv2.matchTemplate(padded, template, method, mask=mask)[:-1]
+        return cv2.matchTemplate(image, template, method, mask=mask)
 
     @staticmethod
     def calculate_ssim(image1, image2) -> float:
@@ -108,12 +116,7 @@ class ImageUtils:
             threshold = extract[1]
             screenshot = ImageUtils.extract_letters(screenshot, letter, threshold)
 
-        # ImageUtils.show_ndarray(screenshot)
-        if mask is not None:
-            # cv2.TM_CCOEFF_NORMED 是针对缩放情况下最推荐的模板匹配方法，因为它对亮度和对比度的变化更具有鲁棒性。
-            result = cv2.matchTemplate(screenshot, template, match_method, mask=mask)
-        else:
-            result = cv2.matchTemplate(screenshot, template, match_method)
+        result = ImageUtils.template_scores(screenshot, template, match_method, mask)
 
         min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
         if match_method in [cv2.TM_SQDIFF, cv2.TM_SQDIFF_NORMED]:

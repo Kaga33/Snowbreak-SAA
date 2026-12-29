@@ -1,4 +1,5 @@
 import logging
+from html import escape
 import sys
 
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -16,12 +17,14 @@ class Stream(QObject):
         self.original_stream = original_stream  # 保留原始输出流
 
     def write(self, message):
-        self.original_stream.write(message)
+        if self.original_stream is not None:
+            self.original_stream.write(message)
         # 发送html文本
         self.message.emit(str(message))
 
     def flush(self):
-        self.original_stream.flush()
+        if self.original_stream is not None:
+            self.original_stream.flush()
 
 
 class HtmlFormatter(logging.Formatter):
@@ -43,7 +46,7 @@ class HtmlFormatter(logging.Formatter):
         # 通过logger等级获取对应颜色
         color = self.formats.get(record.levelno)
         # logger内容获取
-        message = super().format(record)
+        message = escape(super().format(record))
         # 返回对应的html文本
         return f'<span style="color: {color};">{message}</span><br/>'
 
