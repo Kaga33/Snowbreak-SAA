@@ -616,7 +616,7 @@ class Automation:
         """
         try:
             if isinstance(target, str):
-                target = cv2.imread(target)
+                target = ImageUtils.read_image(target)
             temp = target
             if extract:
                 letter = extract[0]

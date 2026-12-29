@@ -101,9 +101,7 @@ class Matcher:
         return step_confidences, step_boxes
 
     def match(self, template_path: str, target: cv2.typing.MatLike):
-        template = cv2.imread(template_path, cv2.IMREAD_UNCHANGED)
-        if template is None:
-            raise ValueError(f"读取图片失败：{template_path}")
+        template = ImageUtils.read_image(template_path, cv2.IMREAD_UNCHANGED)
         mask = ImageUtils.get_template_mask(template)
 
         # 预处理：锐化 + 边缘增强

@@ -1,4 +1,5 @@
 import ctypes
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -32,13 +33,26 @@ def is_fullscreen(hwnd):
 
 class ImageUtils:
     @staticmethod
+    def read_image(path, flags=cv2.IMREAD_COLOR):
+        """Windows 上由 Python 打开 Unicode 路径，交给 OpenCV 解码内存中的图像。"""
+        try:
+            data = Path(path).read_bytes()
+            image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), flags) if data else None
+        except (OSError, TypeError, ValueError, cv2.error):
+            image = None
+        if image is None:
+            # 错误可能被复制到公开问题页，避免暴露本机路径。
+            raise ValueError("读取图片失败，请检查资源文件是否完整")
+        return image
+
+    @staticmethod
     def get_image_info(image_path):
         """
         获取图片的信息，如尺寸。
         :param image_path: 图片路径。
         :return: 图片的宽度和高度。
         """
-        template = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+        template = ImageUtils.read_image(image_path, cv2.IMREAD_GRAYSCALE)
         return template.shape[::-1]
 
     @staticmethod
@@ -48,9 +62,7 @@ class ImageUtils:
         :param target: 目标图片路径或已加载的模板数组。
         :return: 如果图片包含透明通道，并且存在部分透明的像素，就返回 mask，即 alpha 通道；否则，返回 None，表示没有生成掩码。
         """
-        template = target if isinstance(target, np.ndarray) else cv2.imread(target, cv2.IMREAD_UNCHANGED)
-        if template is None:
-            raise ValueError(f"读取图片失败：{target}")
+        template = target if isinstance(target, np.ndarray) else ImageUtils.read_image(target, cv2.IMREAD_UNCHANGED)
 
         if template.ndim == 3 and template.shape[2] == 4:
             alpha = template[:, :, 3]
@@ -81,9 +93,9 @@ class ImageUtils:
         - SSIM值：0到1之间，值越接近1表示图像越相似。
         """
         if isinstance(image1, str):
-            image1 = cv2.imread(image1)
+            image1 = ImageUtils.read_image(image1)
         if isinstance(image2, str):
-            image2 = cv2.imread(image2)
+            image2 = ImageUtils.read_image(image2)
         # 确保图像是灰度图像，转换为灰度图
         image1 = cv2.cvtColor(image1, cv2.COLOR_BGR2GRAY)
         image2 = cv2.cvtColor(image2, cv2.COLOR_BGR2GRAY)
@@ -198,7 +210,7 @@ class ImageUtils:
 
     @staticmethod
     def show_extract(path: str, extract: list):
-        image = cv2.imread(path)
+        image = ImageUtils.read_image(path)
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         letter = extract[0]
         threshold = extract[1]

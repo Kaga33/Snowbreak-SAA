@@ -21,9 +21,7 @@ class OCR:
         self.instance_ocr()
         try:
             if isinstance(image, str):
-                image = cv2.imread(image, cv2.IMREAD_UNCHANGED)  # 读取图像，保持原始通道
-                if image.shape[2] == 4:  # 如果是RGBA图像
-                    image = image[:, :, :3]  # 只保留RGB通道
+                image = ImageUtils.read_image(image, cv2.IMREAD_COLOR)
             if extract:
                 letter = extract[0]
                 threshold = extract[1]
