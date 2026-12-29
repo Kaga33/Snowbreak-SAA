@@ -4,11 +4,15 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
+import cv2
+
 from app.common.config import config
 from app.common.confirmation import raw_ocr, raw_text_required
+from app.common.image_utils import ImageUtils
 from app.modules.automation import automation
 from app.modules.automation.input import Input
 from app.modules.collect_supplies.collect_supplies import CollectSuppliesModule
+from app.modules.get_reward import task_receipt
 from app.modules.ocr.ocr import OCR
 from app.modules.shopping.shopping import ShoppingModule
 from app.modules.use_power.use_power import UsePowerModule
@@ -49,7 +53,8 @@ class PurchaseOcrTests(unittest.TestCase):
         for method in ("move_click", "mouse_click", "mouse_down", "move_to", "press_key", "mouse_scroll"):
             setattr(auto, method, Mock())
         engine = OCR(auto.logger, {
-            "direct": {"1000": "100", "购买": "错误按钮", "付费领取": "免费领取"},
+            "direct": {"1000": "100", "购买": "错误按钮", "付费领取": "免费领取",
+                       "批量领取": "批量删除", "60": "0"},
             "conditional": {"通用银": "数据金", "深渊": "噩梦", "一键收赠": "购买"},
         })
         p(patch.object(config, "save"))
@@ -63,6 +68,63 @@ class PurchaseOcrTests(unittest.TestCase):
         p(patch("app.common.image_utils.win32gui.GetClientRect", return_value=(0, 0, 1920, 1080)))
         p(patch("app.common.image_utils.is_fullscreen", return_value=True))
         p(patch("time.sleep"))
+
+    def test_pc_mail_and_zero_price_pack_with_real_ocr_and_simulated_clicks(self):
+        auto = self.auto
+        clock = self.stack.enter_context(patch.object(task_receipt, "time"))
+        clock.monotonic.side_effect = range(1, 150)
+        self.stack.callback(setattr, config.CheckBox_station_zero, "value", config.CheckBox_station_zero.value)
+        config.CheckBox_station_zero.value = True
+        envelope = ImageUtils.read_image("app/resource/images/collect_supplies/mail.png", cv2.IMREAD_COLOR)
+        for scale in (1, 2):
+            home = frame(scale, ("基地", 1630, 705), ("任务", 1490, 350), ("供应站", 188, 573))
+            popup = frame(scale, ("获得道具", 958, 85), (task_receipt.CLOSE_TEXT, 960, 950))
+            box = ("每日物资配给箱", 365, 652)
+            listing = frame(scale, ("补给", 338, 70), box, ("0", 360, 719))
+            with self.subTest(scale=scale, item="邮件"):
+                auto.move_click.reset_mock()
+                # 模拟只有信封的主页，位置偏离旧坐标，实测模板匹配和缩放。
+                scene = home[0].copy()
+                icon = cv2.resize(envelope, None, fx=scale, fy=scale)
+                x, y = 119 * scale, 468 * scale
+                scene[y:y + icon.shape[0], x:x + icon.shape[1]] = icon
+                mail = frame(scale, ("邮件", 78, 32), ("批量删除", 172, 1033), ("批量领取", 422, 1033))
+                auto.screenshot.screenshot.side_effect = [(scene, *home[1:]), mail, mail, popup, popup, mail]
+                module = CollectSuppliesModule(auto, auto.logger)
+                self.assertTrue(module.receive_mail(), module.mail_note)
+                self.assertIn("见到道具提示", module.mail_note)
+                actual_x, actual_y = auto.move_click.call_args_list[0].args
+                self.assertLessEqual(x, actual_x)
+                self.assertLessEqual(actual_x, x + icon.shape[1])
+                self.assertLessEqual(y, actual_y)
+                self.assertLessEqual(actual_y, y + icon.shape[0])
+                self.assert_verified_clicks(scale, [(141, 484), (422, 1033), (960, 950)])
+            for amount in ("0", "60"):
+                with self.subTest(scale=scale, amount=amount):
+                    auto.move_click.reset_mock()
+                    dialog = frame(scale, (box[0], 1030, 345), ("感知恢复剂", 960, 564),
+                                   (amount, 1075, 771), ("购买", 1338, 771))
+                    tail = [dialog, popup, popup, listing] if amount == "0" else []
+                    auto.screenshot.screenshot.side_effect = [home, listing, dialog, *tail]
+                    module = CollectSuppliesModule(auto, auto.logger)
+                    self.assertIs(module.station_power(), amount == "0", module.station_note)
+                    expected = [(188, 573), (365, 652)]
+                    if amount == "0":
+                        expected.extend([(1338, 771), (960, 950)])
+                        self.assertIn("见到道具提示", module.station_note)
+                    else:
+                        self.assertIn("未购买", module.station_note)
+                    self.assert_verified_clicks(scale, expected)
+
+    def assert_verified_clicks(self, scale, expected):
+        self.assertFalse(raw_text_required.get())
+        self.auto.press_key.assert_not_called()
+        self.assertEqual(self.auto.move_click.call_count, len(expected))
+        for call, (cx, cy) in zip(self.auto.move_click.call_args_list, expected, strict=True):
+            self.assertEqual(call.kwargs["confirmed_input"], 42)
+            x, y = call.args
+            self.assertLess(abs(x / scale - cx), 108)
+            self.assertLess(abs(y / scale - cy), 25)
 
     def test_local_ocr_uses_original_quote_and_reuses_verified_button(self):
         auto = self.auto

@@ -62,6 +62,8 @@ def main():
             ready = (home.start_thread is None and home.pending_report is None and callable(notify)
                      and home.banner.mode_group.checkedId() == int(home.collect_only)
                      and home.report_view.report is None
+                     and home.CheckBox_mail.isChecked() == config.CheckBox_mail.value
+                     and home.CheckBox_station_zero.isChecked() == config.CheckBox_station_zero.value
                      and home.shop_budget.value() == config.shop_budget.value
                      and home.shop_unlimited.isChecked() == config.shop_unlimited.value
                      and home.picker.order.currentIndex() == config.character_order.value

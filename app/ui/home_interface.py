@@ -227,7 +227,11 @@ class Ui_home:
 
     def _supplies(self):
         page, layout = form_page()
-        layout.addWidget(info_group("默认领取", "好友体力和供应站的免费每日物资配给箱。"))
+        layout.addWidget(info_group("默认领取", "好友体力和供应站明确标为“免费领取”的每日物资配给箱。"))
+        self.supplies_hint = label("请点击右上角“加入清单”，再执行下方勾选的项目。", "note", wrap=True)
+        layout.addWidget(self.supplies_hint)
+        layout.addWidget(self._check("CheckBox_station_zero", "0 元体力药（购买每日物资配给箱）"))
+        layout.addWidget(label("卡片和详情均确认零价后才购买一次。无需勾选“商店购买”，不会用药。", "note", wrap=True))
         layout.addWidget(label("同时领取", "strong"))
         layout.addLayout(row(self._check("CheckBox_mail", "邮件"), self._check("CheckBox_fish_bait", "鱼饵"),
                              self._check("CheckBox_dormitory", "宿舍拼图碎片"), None, spacing=22))

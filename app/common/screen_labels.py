@@ -7,6 +7,17 @@ def crop(rect):
     return x0 / 1920, y0 / 1080, x1 / 1920, y1 / 1080
 
 
+def screen_labels(auto, rows, rect):
+    """只接受已知比例的有效整帧。任一框异常时不使用部分结果。"""
+    try:
+        width, height = round(1920 / auto.scale_x), round(1080 / auto.scale_y)
+        if height < 360 or abs(width / height - 16 / 9) > .02:
+            return []
+        return list(positioned_labels(rows, rect, width, height))
+    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+        return []
+
+
 def positioned_labels(rows, rect, width, height):
     # 与原始帧的取整方式保持一致，把文字框中心还原到基准尺寸。
     left, top, right, bottom = rect

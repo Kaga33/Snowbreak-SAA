@@ -1,9 +1,18 @@
+import re
 import time
 
 from app.common.config import config
 from app.common.confirmation import ConfirmationInterrupted, raw_ocr, unique_button
-from app.common.screen_labels import crop, positioned_labels
+from app.common.screen_labels import crop, screen_labels
 from app.modules.automation.timer import Timer
+from app.modules.collect_supplies import daily_pack
+from app.modules.get_reward.task_receipt import (
+    CLOSE_AREA,
+    CLOSE_TEXT,
+    ReceiptView,
+    TaskReceipt,
+    read_receipt,
+)
 
 # 以 1920×1080 客户区为基准。标题、选项和操作按钮不能混用。
 FRIENDS_HEADER = (8 / 1920, 2 / 1080, 168 / 1920, 80 / 1080)
@@ -12,6 +21,68 @@ MY_FRIENDS = (39 / 1920, 96 / 1080, 219 / 1920, 176 / 1080)
 FRIEND_BUTTON = (1687 / 1920, 990 / 1080, 1894 / 1920, 1073 / 1080)
 STATION_ENTRY = (118 / 1920, 531 / 1080, 254 / 1920, 611 / 1080)
 OLD_STATION = (0, 398 / 1080, 104 / 1920, 500 / 1080)
+SUPPLY_HEADER = crop((133, 44, 376, 91))
+MAIL_ENTRY = crop((36, 367, 242, 527))
+MAIL_HEADER = (0, 0, 315, 102)
+MAIL_TOOLBAR = (0, 910, 605, 1080)
+MAIL_ACTIONS = (212, 910, 605, 1080)
+MAIL_EMPTY = crop((520, 400, 1400, 640))
+MAIL_NAMES = ("邮件", "邮箱", "邮件箱", "收件箱")
+MAIL_CLAIMS = ("批量领取", "一键领取", "全部领取")
+NO_ATTACHMENTS = ("暂时没有邮件", "暂无邮件", "暂无附件可领取", "没有可领取的附件", "暂无可领取的附件",
+                  "没有可领取的邮件", "暂无可领取邮件", "暂无可领取的邮件")
+
+
+def _mail_page(auto):
+    rows = auto.read_text_from_crop(crop=crop(MAIL_HEADER), is_log=False)
+    if rows == []:
+        # 老布局的标题旁有图标，可能漏读。仅以左下方成对出现的两个完整按钮补证。
+        # 左侧删除按钮仅用于定位邮箱，绝不作为点击目标。
+        toolbar = auto.read_text_from_crop(crop=crop(MAIL_TOOLBAR), is_log=False)
+        pair = sorted(screen_labels(auto, toolbar, MAIL_TOOLBAR), key=lambda item: item[2])
+        if len(pair) != 2:
+            return False
+        (left, ls, lx, ly), (right, rs, rx, ry) = pair
+        return (left == "删除已读" and .9 <= ls <= 1 and 65 <= lx <= 220 and 941 <= ly <= 1060
+                and right == "批量领取" and .9 <= rs <= 1 and 285 <= rx <= 525 and abs(ry - ly) <= 18)
+    labels = sorted(screen_labels(auto, rows, MAIL_HEADER), key=lambda item: item[2])
+    if len(labels) not in (1, 2):
+        return False
+    name, score, x, y = labels[0]
+    if not (.9 <= score <= 1 and 26 <= x <= 215 and 11 <= y <= 84):
+        return False
+    count = r"[(（]?\d{1,4}/\d{1,4}[)）]?"
+    if len(labels) == 1:
+        return any(re.fullmatch(title + "(?:" + count + ")?", name) for title in MAIL_NAMES)
+    value, confidence, cx, cy = labels[1]
+    return (name in MAIL_NAMES and .9 <= confidence <= 1 and cx >= x + 50
+            and abs(y - cy) <= 24 and re.fullmatch(count, value) is not None)
+
+
+def _has_item_overlay(auto):
+    """标题或关闭提示可能先消失，不能操作透过弹窗看见的页面。"""
+    if read_receipt(auto) is not ReceiptView.ABSENT:
+        return True
+    rows = auto.read_text_from_crop(crop=crop(CLOSE_AREA), is_log=False)
+    return any(isinstance(row, (tuple, list)) and row and isinstance(row[0], str)
+               and CLOSE_TEXT in "".join(row[0].split()) for row in rows or ())
+
+
+def _mail_button(auto):
+    """允许按钮在左下方移动，排除旁边的删除按钮、右侧单封邮件和正文。"""
+    rows = auto.read_text_from_crop(crop=crop(MAIL_ACTIONS), is_log=False)
+    labels = screen_labels(auto, rows, MAIL_ACTIONS)
+    targets = [i for i, row in enumerate(labels) if "领取" in row[0]]
+    if len(targets) != 1:
+        return None
+    index = targets[0]
+    name, score, x, y = labels[index]
+    if name not in MAIL_CLAIMS or not (.9 <= score <= 1 and 265 <= x <= 550 and 941 <= y <= 1060):
+        return None
+    if any(text != name and abs(cx - x) < 110 and abs(cy - y) < 48 for text, _, cx, cy in labels):
+        return None
+    # 规范化仅用于核对，自动化层精确匹配时需要原始文本（含字间空格）。
+    return rows[index][0], x, y
 
 
 def _friends_sidebar(auto):
@@ -19,19 +90,13 @@ def _friends_sidebar(auto):
     rows = auto.read_text_from_crop(crop=crop(FRIENDS_SIDEBAR), is_log=False)
     anchors = {"我的好友": (122, 138), "好友申请": (122, 250), "黑名单": (106, 475)}
     seen = set()
-    try:
-        width, height = round(1920 / auto.scale_x), round(1080 / auto.scale_y)
-        if height < 360 or abs(width / height - 16 / 9) > .02:
+    for label, score, x, y in screen_labels(auto, rows, FRIENDS_SIDEBAR):
+        if label not in anchors:
+            continue
+        cx, cy = anchors[label]
+        if label in seen or not .9 <= score <= 1 or abs(x - cx) > 32 or abs(y - cy) > 21:
             return False
-        for label, score, x, y in positioned_labels(rows, FRIENDS_SIDEBAR, width, height):
-            if label not in anchors:
-                continue
-            cx, cy = anchors[label]
-            if label in seen or not .9 <= score <= 1 or abs(x - cx) > 32 or abs(y - cy) > 21:
-                return False
-            seen.add(label)
-    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
-        return False
+        seen.add(label)
     return seen == anchors.keys()
 
 
@@ -51,13 +116,17 @@ class CollectSuppliesModule:
         self.logger = logger
         self.is_log = False
         self.report_detail = ""
+        self.mail_note = ""
         self.friend_note = ""
         self.station_note = ""
         self._lost_screen = False
+        self.halt_queue = False
 
     def run(self):
         self.is_log = config.isLog.value
         self._lost_screen = False
+        self.halt_queue = False
+        self.mail_note = ""
         self.friend_note = ""
         self.station_note = ""
         self.report_detail = "检查游戏主页时中断"
@@ -65,6 +134,7 @@ class CollectSuppliesModule:
         if self.free_only:
             # 纯领取不会登录或尝试用 Esc 关闭用户当前的界面。
             if self.auto.take_screenshot() is None or not self.auto.is_home():
+                self.halt_queue = True
                 self.report_detail = "请先进入游戏主页，再开始纯领取"
                 self.logger.warning(self.report_detail)
                 return False
@@ -78,6 +148,7 @@ class CollectSuppliesModule:
             steps.extend((name, step) for option, name, step in optional if option.value is True)
             try:
                 if not self.auto.back_to_home():
+                    self.halt_queue = True
                     self.report_detail = "未能确认游戏主页"
                     return False
             except TimeoutError:
@@ -86,20 +157,25 @@ class CollectSuppliesModule:
         steps.extend((("好友体力", self.friends_power), ("供应站", self.station_power)))
         failed = []
         for name, step in steps:
-            self.report_detail = f"{name}检查中断"
+            self.report_detail = self._summary(f"{name}检查中断")
             try:
                 completed = step()
             except ConfirmationInterrupted:
-                self.report_detail = f"{name}核对中断，已停止，请检查当前页面"
+                if not self.halt_queue:
+                    self.report_detail = self._summary(f"{name}核对中断，已停止，请检查当前页面")
                 raise
             if not completed:
+                if self.halt_queue:
+                    return False
                 if self._lost_screen:
-                    self.report_detail = f"{name}检查时截图失败"
+                    self.halt_queue = True
+                    self.report_detail = self._summary(f"{name}检查时截图失败")
                     return False
                 failed.append(name)
             # 子任务超时也必须确认已回到主页。恢复失败或用户停止时不再操作。
-            self.report_detail = f"{name}检查后未能确认主页"
+            self.report_detail = self._summary(f"{name}检查后未能确认主页")
             if not self.auto.back_to_home():
+                self.halt_queue = True
                 return False
         if failed:
             self.report_detail = "、".join(failed) + "未完成"
@@ -107,11 +183,11 @@ class CollectSuppliesModule:
             self.report_detail = "已检查好友体力" if self.station_note else "已检查好友体力和供应站"
         else:
             self.report_detail = f"已检查 {len(steps)} 项"
-        if self.friend_note:
-            self.report_detail += "，" + self.friend_note
-        if self.station_note:
-            self.report_detail += "，" + self.station_note
+        self.report_detail = self._summary(self.report_detail)
         return not failed
+
+    def _summary(self, status):
+        return "，".join(filter(None, (status, self.mail_note, self.friend_note, self.station_note)))
 
     def _frames(self, action, seconds=30):
         """每次循环检查截止时间、更新画面，包含点击后直接 continue 的分支。"""
@@ -175,18 +251,22 @@ class CollectSuppliesModule:
 
     @raw_ocr()
     def station_power(self):
-        """只认同一张每日物资卡片上的免费领取按钮，不打开购买或活动弹窗。"""
+        """纯领取只点明确的免费按钮。自定义可以另行启用零价配给箱核对。"""
         title = (223 / 1920, 625 / 1080, 500 / 1920, 677 / 1080)
         button = (223 / 1920, 677 / 1080, 500 / 1920, 785 / 1080)
         opened = selected = claimed = direct = False
         missing_title = missing_card = entry_reads = 0
         self.station_note = ""
-        for _ in self._frames("领取每日物资配给箱"):
+        allow_zero = not self.free_only and config.CheckBox_station_zero.value is True
+        deadline = time.monotonic() + 30
+        frames = self._frames("领取每日物资配给箱")
+        for _ in frames:
             if not opened:
                 if not self.auto.is_home():
-                    self.logger.warning("未确认主页，已跳过供应站入口")
-                    self.station_note = "未确认主页，跳过供应站"
-                    return True
+                    self.station_note = "供应站入口处未确认主页，已停止"
+                    self.report_detail = self._summary("领取物资中断")
+                    self.halt_queue = True
+                    return False
                 # 当前 PC 主页左下直接写着“供应站”。入口同时完成选页，无需再点左侧菜单。
                 labels = self.auto.read_text_from_crop(crop=STATION_ENTRY, is_log=False)
                 if unique_button(labels, "供应站"):
@@ -220,8 +300,7 @@ class CollectSuppliesModule:
                                                    crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
                                                    is_log=self.is_log):
                 return True
-            if not self.auto.find_element('补给', 'text', include=False,
-                                          crop=(133 / 1920, 44 / 1080, 376 / 1920, 91 / 1080), is_log=self.is_log):
+            if not self.auto.find_element('补给', 'text', include=False, crop=SUPPLY_HEADER, is_log=False):
                 missing_title += 1
                 if not claimed and missing_title >= 5:
                     self.logger.warning("未确认补给页面，已跳过供应站领取")
@@ -247,21 +326,36 @@ class CollectSuppliesModule:
                 self.logger.info("未识别到每日物资配给箱，已跳过供应站领取")
                 self.station_note = "未找到每日配给箱"
                 return True
-            if self.auto.find_element('已领取', 'text', include=False, crop=button, is_log=self.is_log):
+            if self.auto.find_element('已领取', 'text', include=False, crop=button, is_log=False):
                 self.logger.info("每日物资已领取")
                 self.station_note = "配给箱显示已领取"
                 return True
             if claimed:
                 continue
-            if self.auto.find_element(['购买', '付费'], 'text', crop=button, is_log=self.is_log):
+            if self.auto.find_element(['购买', '付费'], 'text', crop=button, is_log=False):
                 self.logger.warning("每日物资区域包含付费提示，已跳过领取")
                 self.station_note = "配给箱含付费提示，已跳过"
                 return True
-            # 按钮里只能有唯一的“免费领取”。币标、金额、额外文字和弱识别均不能点。
+            if allow_zero and _has_item_overlay(self.auto):
+                self.station_note = "打开配给箱前出现其他道具提示"
+                return False
+            # 明确免费的旧按钮和需要打开详情的零价卡片分开，绝不点击价格本身。
             lines = self.auto.read_text_from_crop(crop=button, is_log=False)
             if not unique_button(lines, "免费领取"):
-                self.logger.info("未确认唯一的免费领取按钮，已跳过每日物资")
-                self.station_note = "配给箱未确认免费领取，已跳过"
+                if allow_zero and daily_pack.zero_card(self.auto, lines):
+                    if not self.auto.click_element(daily_pack.PACK, "text", include=False, need_ocr=False,
+                                                   crop=crop(daily_pack.CARD), action="verified_click",
+                                                   deadline=deadline, is_log=False):
+                        self.station_note = "未能打开配给箱详情"
+                        return False
+                    return self._buy_zero_pack(frames, deadline)
+                if allow_zero:
+                    self.station_note = "未确认配给箱卡片零价，已跳过"
+                elif not self.free_only and unique_button(lines, "0"):
+                    self.station_note = "配给箱未确认免费领取，未启用 0 元体力药"
+                else:
+                    self.station_note = "配给箱未确认免费领取，已跳过"
+                self.logger.info(self.station_note)
                 return True
             # 在同一帧、同一裁剪区域使用刚核对过的识别框。
             claimed = self.auto.click_element('免费领取', 'text', include=False, crop=button,
@@ -272,21 +366,144 @@ class CollectSuppliesModule:
                 return True
         return False
 
-    def receive_mail(self):
-        opened = claimed = False
-        for _ in self._frames("领取邮箱资源"):
-            if not opened:
-                if self.auto.is_home():
-                    opened = self._click_position(115, 468)
+    def _buy_zero_pack(self, frames, deadline):
+        """卡片已打开。两次独立截图都核对详情和交易行，至多提交一次。"""
+        previous = stamp = None
+        self.station_note = "配给箱详情未确认，未购买"
+        for _ in frames:
+            current = getattr(self.auto, "_input_at_capture", None)
+            if current is None or (stamp is not None and stamp != current):
+                raise ConfirmationInterrupted("配给箱核对期间收到键鼠输入")
+            stamp = current
+            if _has_item_overlay(self.auto):
+                self.station_note = "出现非本次购买的道具提示，未购买"
+                return False
+            button = crop(daily_pack.BUY)
+            if not self.auto.find_element("购买", "text", include=False, crop=button, is_log=False):
+                if previous is None:
+                    continue
+                self.station_note = "配给箱购买按钮变化，未购买"
+                return False
+            offer, reason = daily_pack.read_offer(self.auto)
+            if not offer:
+                self.station_note = f"{reason}，未购买"
+                return False
+            if previous and not offer.matches(previous):
+                self.station_note = "配给箱两次核价不一致，未购买"
+                return False
+            if previous is None:
+                previous = offer
                 continue
-            if self.auto.find_element('获得道具', 'text', crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
-                                      is_log=self.is_log):
+            if not self.auto.click_element("购买", "text", include=False, need_ocr=False,
+                                           crop=crop(daily_pack.PAYMENT), is_log=False,
+                                           action="verified_click", deadline=deadline):
+                self.station_note = "未能确认配给箱购买按钮，未购买"
+                return False
+            return self._wait_for_claim(frames, deadline, mail=False)
+        return False
+
+    def _wait_for_claim(self, frames, deadline, *, mail):
+        """只处理本轮提交后的回执。结果未明时保留现场，不交给通用返回逻辑。"""
+        receipt = TaskReceipt()
+        name = "邮件领取" if mail else "0 元配给箱购买"
+        if mail:
+            self.mail_note = ""
+        else:
+            self.station_note = ""
+        self.halt_queue = True
+        self.report_detail = self._summary(f"{name}已提交，结果未确认，请勿重复操作")
+        for _ in frames:
+            if receipt.sent:
+                if _has_item_overlay(self.auto):
+                    continue
+                if not mail and self.auto.find_element("购买", "text", crop=crop(daily_pack.BUY), is_log=False):
+                    continue
+                original = (_mail_page(self.auto) if mail else
+                            self.auto.find_element("补给", "text", include=False, crop=SUPPLY_HEADER, is_log=False))
+                if original or self.auto.is_home():
+                    if mail:
+                        self.mail_note = "邮件领取后见到道具提示"
+                    else:
+                        self.station_note = "0 元配给箱购买后见到道具提示"
+                    self.halt_queue = False
+                    return True
+                continue
+            if receipt.update(self.auto, deadline):
+                if receipt.confirmed:
+                    self.report_detail = self._summary(f"{name}后见到道具提示，未确认页面恢复，请勿重复操作")
+                continue
+            if mail and self._empty_mail() and _mail_page(self.auto):
+                self.mail_note = "邮件页显示无可领取附件"
+                self.halt_queue = False
                 return True
-            if claimed or self.auto.find_element(['暂无邮件', '没有可领取'], 'text', is_log=False):
+        return False
+
+    def _empty_mail(self):
+        rows = self.auto.read_text_from_crop(crop=MAIL_EMPTY, is_log=False)
+        return any(unique_button(rows, message) for message in NO_ATTACHMENTS)
+
+    def _open_mail(self, deadline):
+        rows = self.auto.read_text_from_crop(crop=MAIL_ENTRY, is_log=False)
+        for name in MAIL_NAMES:
+            if unique_button(rows, name):
+                return self.auto.click_element(name, "text", include=False, need_ocr=False, crop=MAIL_ENTRY,
+                                               action="verified_click", deadline=deadline, is_log=False)
+        icon = self.auto.find_element("app/resource/images/collect_supplies/mail.png", "image",
+                                      threshold=.85, crop=MAIL_ENTRY, is_log=False)
+        if not icon:
+            if rows:
+                return False
+            # 旧版主页只有无文字的信封。沿用经主页双锚点确认的位置，进入后仍须核对页头。
+            icon = (int(115 / self.auto.scale_x), int(468 / self.auto.scale_y))
+        return self.auto.click_element_with_pos(icon, action="verified_click", deadline=deadline)
+
+    @raw_ocr()
+    def receive_mail(self):
+        opened = False
+        previous = stamp = None
+        self.mail_note = "未确认邮箱入口"
+        deadline = time.monotonic() + 20
+        frames = self._frames("领取邮箱资源", seconds=20)
+        for _ in frames:
+            if not opened:
+                if not self.auto.is_home():
+                    self.mail_note = "邮箱入口处未确认主页"
+                    self.report_detail = self.mail_note
+                    self.halt_queue = True
+                    return False
+                opened = self._open_mail(deadline)
+                if not opened:
+                    return False
+                self.mail_note = "未确认邮箱页面"
+                continue
+            if not _mail_page(self.auto):
+                previous = None
+                continue
+            if _has_item_overlay(self.auto):
+                self.mail_note = "邮件领取前出现其他道具提示"
+                return False
+            if self._empty_mail():
+                self.mail_note = "邮件页显示无可领取附件"
                 return True
-            claimed = self.auto.click_element('批量领取', 'text', include=False,
-                                              crop=(303 / 1920, 982 / 1080, 462 / 1920, 1028 / 1080),
-                                              is_log=self.is_log)
+            self.mail_note = "邮箱未确认批量领取按钮"
+            button = _mail_button(self.auto)
+            if not button:
+                previous = None
+                continue
+            current = getattr(self.auto, "_input_at_capture", None)
+            if current is None or (stamp is not None and stamp != current):
+                raise ConfirmationInterrupted("邮件核对期间收到键鼠输入")
+            stamp = current
+            name, x, y = button
+            if (previous is None or previous[0] != name
+                    or abs(previous[1] - x) > 10 or abs(previous[2] - y) > 10):
+                previous = button
+                continue
+            if not self.auto.click_element(name, "text", include=False, crop=crop(MAIL_ACTIONS),
+                                           need_ocr=False, is_log=False, action="verified_click", deadline=deadline):
+                self.mail_note = "未能点击邮件领取按钮"
+                return False
+            return self._wait_for_claim(frames, deadline, mail=True)
         return False
 
     def receive_fish_bait(self):

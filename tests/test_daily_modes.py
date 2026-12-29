@@ -55,7 +55,7 @@ class DailyModes(unittest.TestCase):
         defaults.update(collect_only=False, character_order=0, shop_maximum=False, shop_unlimited=False,
                         shop_budget=0, shop_quantity=1,
                         CheckBox_open_game_directly=False, auto_start_task=False, LineEdit_game_directory="./",
-                        CheckBox_mail=False, CheckBox_fish_bait=False, CheckBox_dormitory=False,
+                        CheckBox_mail=False, CheckBox_station_zero=False, CheckBox_fish_bait=False, CheckBox_dormitory=False,
                         CheckBox_redeem_code=False, import_codes=[], used_codes=[],
                         ComboBox_after_use=0, ComboBox_power_usage=0, CheckBox_is_use_chip=False,
                         CheckBox_is_use_power=False, server_interface=0, enter_interface=1, inform_message=False)
@@ -164,6 +164,62 @@ class DailyModes(unittest.TestCase):
             self.after.assert_not_called()
             self.post.assert_not_called()
             self.assertEqual(RunReport.load(["领取物资", "任务奖励"], self.path).summary, "2 项已完成")
+
+    def test_mail_and_zero_pack_require_supplies_but_never_enable_the_store(self):
+        page = self.page()
+        page.resize(856, 627)
+        page.set_current_index(1)
+        self.assertFalse(page.CheckBox_station_zero.isChecked())
+        self.assertFalse(page.supplies_hint.isVisible())
+        page.CheckBox_mail.click()
+        page.CheckBox_station_zero.click()
+        self.app.processEvents()
+        self.assertTrue(page.supplies_hint.isVisible())
+        self.assertFalse(config.CheckBox_stamina_2.value)
+        page.include.click()
+        self.assertFalse(page.supplies_hint.isVisible())
+        self.assertTrue(config.CheckBox_stamina_2.value)
+        self.assertTrue(config.CheckBox_station_zero.value)
+        self.assertTrue(config.CheckBox_mail.value)
+        for label in ("0 元体力药", "邮件"):
+            self.assertIn(label, page.rows[1].detail)
+        page.banner.mode_group.button(1).click()
+        self.assertNotIn("体力药", page.rows[1].detail)
+        self.assertNotIn("邮件", page.rows[1].detail)
+        page.banner.mode_group.button(0).click()
+        restored = self.page()
+        self.assertTrue(restored.CheckBox_mail.isChecked())
+        self.assertTrue(restored.CheckBox_station_zero.isChecked())
+        self.assertFalse(restored.CheckBox_shop_3.isChecked())
+        self.assertFalse(restored.CheckBox_is_use_power.isChecked())
+        self.assertEqual(config.shop_budget.value, 0)
+        with patch.object(restored, "start_daily") as start:
+            restored.PushButton_start.click()
+        self.assertEqual(start.call_args.args[0], [("领取物资", home.CollectSuppliesModule)])
+
+    def test_unconfirmed_supplies_stop_before_later_purchases_and_preserve_the_report(self):
+        for outcome in ("halt", "stop", "capture"):
+            worker = self.worker([("领取物资", home.CollectSuppliesModule), ("商店购买", home.ShoppingModule)])
+
+            def unconfirmed(module, outcome=outcome, worker=worker):
+                module.halt_queue = True
+                module.report_detail = "0 元配给箱购买已提交，结果未确认，请勿重复操作"
+                if outcome == "capture":
+                    raise CaptureError(WindowStatus.BLANK)
+                if outcome == "stop":
+                    worker.stop()
+                    raise RuntimeError("stopped")
+                return False
+
+            with patch.object(home.CollectSuppliesModule, "run", unconfirmed), \
+                    patch.object(home.ShoppingModule, "run") as purchase:
+                worker.run()
+                purchase.assert_not_called()
+            worker.auto.back_to_home.assert_not_called()
+            worker.auto.press_key.assert_not_called()
+            self.assertEqual(worker.outcome, "stopped" if outcome == "stop" else "failed")
+            self.assertEqual(worker.report.rows[1].state, "未执行")
+            self.assertIn("结果未确认", worker.report.rows[0].detail)
 
     def test_pure_wrong_page_and_interruption_never_attempt_recovery(self):
         tasks = home.daily_queue(set(), self.log, collect_only=True)

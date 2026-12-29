@@ -142,10 +142,14 @@ class StartThread(QThread, BaseTask):
                     return
                 state = "已完成" if result is True else "未完成" if result is False else "已跳过"
                 self.report.record(name, state, getattr(current, "report_detail", ""))
+                halt = isinstance(current, CollectSuppliesModule) and current.halt_queue
                 current = None
                 self.progress.emit(name, state)
                 if result is False:
                     failed.append(name)
+                    if halt:
+                        reason = "物资领取中断，已停止后续操作，请核对当前页面"
+                        break
                     if module is GetRewardModule:
                         # 领奖是最后一项。保留失败现场，避免对未确认的画面继续发送返回键。
                         reason = "任务奖励未完成，已停止操作，请核对当前页面"
@@ -205,7 +209,8 @@ class StartThread(QThread, BaseTask):
         finally:
             if self.cancelled.is_set():
                 self.outcome = "stopped"
-                if isinstance(current, (ShoppingModule, UsePowerModule, PersonModule)) and current.report_detail:
+                if (isinstance(current, (CollectSuppliesModule, ShoppingModule, UsePowerModule, PersonModule))
+                        and current.report_detail):
                     # 可能已经消耗资源，停止时仍保留已知的进度，避免盲目重试。
                     self.report.record(name, "已停止", current.report_detail)
                 reason = ""
@@ -477,10 +482,13 @@ class Home(QFrame, Ui_home, BaseInterface):
         self._refresh_power_controls()
         self.refresh_schedule()
         self.show_shop_group()
-        extra = sum(box.isChecked() for box in (self.CheckBox_mail, self.CheckBox_fish_bait,
-                                               self.CheckBox_dormitory, self.CheckBox_redeem_code))
+        extra = sum(box.isChecked() for box in (self.CheckBox_fish_bait, self.CheckBox_dormitory,
+                                               self.CheckBox_redeem_code))
+        mail, zero = self.CheckBox_mail.isChecked(), self.CheckBox_station_zero.isChecked()
+        supplies = ("邮件 · " if mail else "") + ("好友 · 0 元体力药" if zero else "好友 · 每日物资")
+        self.supplies_hint.setVisible(not self.CheckBox_stamina_2.isChecked() and bool(mail or zero or extra))
         self.rows[1].show_summary("好友体力 · 免费物资" if self.collect_only
-                                  else "好友体力 · 每日物资" + (f"  +{extra}" if extra else ""))
+                                  else supplies + (f"  +{extra}" if extra else ""))
         picks = self.picker.codes
         valid = [code for code in picks if code in BY_CODE]
         if len(valid) < len(picks):

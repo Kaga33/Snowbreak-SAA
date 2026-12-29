@@ -154,6 +154,8 @@ class Config(QConfig):
     CheckBox_is_use_chip = ConfigItem("home_interface_person", "CheckBox_is_use_chip", False, DailySwitchValidator())
 
     CheckBox_mail = ConfigItem("home_interface_reward", "CheckBox_mail", False, DailySwitchValidator())
+    CheckBox_station_zero = ConfigItem("home_interface_reward", "CheckBox_station_zero", False,
+                                       DailySwitchValidator())
     CheckBox_fish_bait = ConfigItem("home_interface_reward", "CheckBox_fish_bait", False, DailySwitchValidator())
     CheckBox_dormitory = ConfigItem("home_interface_reward", "CheckBox_dormitory", False, DailySwitchValidator())
     CheckBox_redeem_code = ConfigItem("home_interface_reward", "CheckBox_redeem_code", False, DailySwitchValidator())
