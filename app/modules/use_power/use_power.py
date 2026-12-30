@@ -2,10 +2,26 @@ import re
 import time
 
 from app.common.config import config
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr, unique_button
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    NavigationCheck,
+    StaleInput,
+    raw_ocr,
+    unique_button,
+    wait_for_idle,
+)
 from app.common.screen_labels import crop
 from app.modules.automation.timer import Timer
-from app.modules.use_power.abyss import CARDS, LOWER, ROUTINE_TAB, read_card, read_map
+from app.modules.use_power.abyss import (
+    BATTLE_ENTRY,
+    CARDS,
+    LOWER,
+    ROUTINE_ENTRY,
+    ROUTINE_TAB,
+    read_card,
+    read_entry,
+    read_map,
+)
 
 
 def power_skip_reason() -> str:
@@ -174,15 +190,76 @@ class UsePowerModule:
         self.logger.error("检查体力超时")
         return False
 
+    def _open_routine(self, timeout, deadline):
+        """入口各点一次。过渡动画中旧按钮可能还在，不能据此再次打开或关闭菜单。"""
+        self.report_detail = "等待后勤入口键鼠空闲"
+        stamp = wait_for_idle(self.auto, timeout=3, quiet=.5)
+        if stamp is None:
+            raise ConfirmationInterrupted("无法确认后勤入口的键鼠状态")
+        entrance = NavigationCheck(self.auto, stamp)
+        battle_sent = routine_sent = False
+        stage_end = min(time.monotonic() + 10, deadline)
+        self.report_detail = "未确认大厅的「战斗」入口"
+        while not timeout.reached() and time.monotonic() < stage_end:
+            waiting = self.report_detail
+            self.report_detail = "后勤入口截图失败，请检查游戏窗口"
+            if self.auto.take_screenshot() is None:
+                self.logger.error(self.report_detail)
+                return False
+            self.report_detail = waiting
+            try:
+                entrance.check_frame()
+                if read_entry(self.auto, ROUTINE_TAB, "常规行动"):
+                    return True
+                entry = None
+                if not routine_sent:
+                    if battle_sent:
+                        entry = read_entry(self.auto, ROUTINE_ENTRY, "常规行动")
+                    elif self.auto.is_home():
+                        entry = read_entry(self.auto, BATTLE_ENTRY, "战斗")
+                        if entry:
+                            # 若展开层仍露出主页和战斗入口，不能再把菜单收起。
+                            entry = read_entry(self.auto, ROUTINE_ENTRY, "常规行动") or entry
+                if not entry:
+                    time.sleep(.25)
+                    continue
+                self.report_detail = f"未能点击「{entry.target}」入口"
+                point = round(entry.x / self.auto.scale_x), round(entry.y / self.auto.scale_y)
+                if not self.auto.click_element_with_pos(point, action="verified_click", deadline=stage_end):
+                    return False
+            except StaleInput:
+                # 已点常规行动后只读底部页签。鼠标移动可等待静置，不能再点入口或放宽选关核对。
+                if not entrance.discard_stale(motion_only=routine_sent):
+                    raise
+                self.logger.info("后勤入口键鼠状态变化，已丢弃旧画面，重新识别")
+                continue
+            if entry.target == "常规行动":
+                routine_sent = True
+                self.report_detail = "已点「常规行动」，未确认底部页签"
+            else:
+                battle_sent = True
+                self.report_detail = "已点「战斗」，未确认右侧「常规行动」"
+            self.logger.debug("已点击后勤入口「%s」，等待切页", entry.target)
+            entrance.sent()
+            stage_end = min(time.monotonic() + 10, deadline)
+            time.sleep(.5)
+        self.report_detail += "，等待超时"
+        self.logger.error("刷常规后勤超时")
+        return False
+
     @raw_ocr()
     def by_routine_logistics(self):
         """通过常规后勤使用体力"""
         deadline = time.monotonic() + 50
         timeout = Timer(50).start()
-        enter_routine = enter_battle = enter_chasm = False
+        if not self._open_routine(timeout, deadline):
+            return False
+        enter_battle = enter_chasm = False
         scrolls = missing = 0
         previous = previous_input = None
+        selection = NavigationCheck(self.auto)
         battle_stage = '发起速战'
+        missing_dialog = 0
 
         while not timeout.reached():
             self.report_detail = "后勤截图失败，请检查游戏窗口"
@@ -190,27 +267,17 @@ class UsePowerModule:
                 self.logger.error("刷常规后勤时截图失败")
                 return False
 
-            if not enter_routine:
-                self.report_detail = "未确认常规行动页面"
-                if self.auto.find_element("常规行动", "text", include=False, crop=crop(ROUTINE_TAB)):
-                    enter_routine = True
-                elif self.auto.is_home() and self.auto.click_element(
-                        "战斗", "text", include=False, crop=crop((1510, 450, 1650, 530)),
-                        action="verified_click", deadline=deadline, extract=[(39, 39, 56), 128]):
-                    time.sleep(1)
-                elif self.auto.click_element("常规行动", "text", include=False, action="verified_click",
-                                             crop=crop((1510, 475, 1920, 695)), deadline=deadline):
-                    time.sleep(0.5)
-                else:
-                    time.sleep(0.25)
-                continue
-
             if not enter_chasm:
                 target = "深渊" if enter_battle else "浴火之战"
                 self.report_detail = f"未能确认「{target}」，请检查关卡列表"
                 stamp = getattr(self.auto, "_input_at_capture", None)
-                if stamp is None or (previous_input is not None and previous_input != stamp):
+                if stamp is None:
                     raise ConfirmationInterrupted("关卡核对期间的键鼠输入状态发生变化")
+                if previous_input is not None and previous_input != stamp:
+                    if not selection.discard_stale(motion_only=True):
+                        raise ConfirmationInterrupted("关卡核对期间的键鼠输入状态发生变化")
+                    previous = previous_input = None
+                    continue
                 previous_input = stamp
                 position = read_map(self.auto) if enter_battle else read_card(self.auto)
                 if position is None:
@@ -227,28 +294,33 @@ class UsePowerModule:
                     time.sleep(0.35)
                     continue
                 previous = previous_input = None
-                if position.target:
-                    # 点击使用刚核对的同一帧、同一裁剪区。不能用整屏第二次查找或替换为其他难度。
-                    area = LOWER if enter_battle else CARDS
-                    if not self.auto.click_element(target, "text", include=False, crop=crop(area),
-                                                   need_ocr=False, action="verified_click", deadline=deadline):
-                        self.report_detail = f"未能选中「{target}」，已停止后勤"
-                        return False
-                    if enter_battle:
-                        enter_chasm = True
-                    else:
-                        enter_battle = True
-                    scrolls = 0
-                    time.sleep(1)
-                    continue
+                try:
+                    if position.target:
+                        # 仅用第二张稳定画面中的原始文字框。移动中断后必须从头核对两次。
+                        area = LOWER if enter_battle else CARDS
+                        if not self.auto.click_element(target, "text", include=False, crop=crop(area),
+                                                       need_ocr=False, action="verified_click", deadline=deadline):
+                            self.report_detail = f"未能选中「{target}」，已停止后勤"
+                            return False
+                        if enter_battle:
+                            enter_chasm = True
+                        else:
+                            enter_battle = True
+                        scrolls = 0
+                        time.sleep(1)
+                        continue
 
-                if scrolls >= (2 if enter_battle else 6):
-                    self.logger.error(f"查找「{target}」滚动后仍无进展，已停止后勤")
-                    return False
-                if not self.auto.verified_scroll(int(1280 / self.auto.scale_x), int(720 / self.auto.scale_y),
-                                                 -8500 if enter_battle else -6000, deadline=deadline):
-                    self.report_detail = f"查找「{target}」时滚动中断"
-                    return False
+                    if scrolls >= (2 if enter_battle else 6):
+                        self.logger.error(f"查找「{target}」滚动后仍无进展，已停止后勤")
+                        return False
+                    if not self.auto.verified_scroll(int(1280 / self.auto.scale_x), int(720 / self.auto.scale_y),
+                                                     -8500 if enter_battle else -6000, deadline=deadline):
+                        self.report_detail = f"查找「{target}」时滚动中断"
+                        return False
+                except StaleInput:
+                    if not selection.discard_stale(motion_only=True):
+                        raise
+                    continue
                 scrolls += 1
                 time.sleep(1.4)
                 continue
@@ -295,6 +367,13 @@ class UsePowerModule:
                     battle_stage = '确认速战'
                 time.sleep(0.5)
                 continue
+            # 切换最大次数后的首帧可能只有背景。仅空白面板允许短暂只读等待，
+            # 原弹窗、消费提示、数量和消耗仍须在后续同一帧完整核对。
+            if (not dialog and missing_dialog < 2 and self.auto.read_text_from_crop(
+                    crop=crop((808, 219, 1368, 875)), is_log=False) == []):
+                missing_dialog += 1
+                time.sleep(.35)
+                continue
             cost = self._read_abyss_cost() if dialog else None
             if not cost:
                 self.report_detail = "未能核对深渊速战次数和感知消耗"
@@ -308,9 +387,7 @@ class UsePowerModule:
             battle_stage = '等待完成'
             time.sleep(0.5)
         else:
-            if not enter_routine:
-                self.report_detail = "等待常规行动页超时"
-            elif not enter_chasm:
+            if not enter_chasm:
                 self.report_detail = "等待深渊难度稳定超时" if enter_battle else "查找浴火之战超时"
             else:
                 self.report_detail = f"后勤速战超时，停在「{battle_stage}」"
@@ -345,7 +422,9 @@ class UsePowerModule:
 
     def _read_abyss_cost(self):
         # 当前深渊每次消耗 40 感知。核对两处独立数字，不能把“最大”按钮响应当作扣费成功。
-        rows = self.auto.read_text_from_crop(crop=crop((858, 671, 963, 761)), is_log=False)
+        # 4K 的孤立数字 1 在偏右的窄框中会被读成 L。以数量框中心留出上下边距，
+        # 原文必须是唯一的正整数，绝不把字母改写成次数。
+        rows = self.auto.read_text_from_crop(crop=crop((838, 665, 974, 769)), is_log=False)
         if not isinstance(rows, (tuple, list)) or not rows or not isinstance(rows[0], (tuple, list)) or not rows[0]:
             return None
         count = rows[0][0]

@@ -8,18 +8,34 @@ import cv2
 import win32clipboard
 import win32con
 import win32gui
+from pywintypes import error as Win32Error
 
 from app.common.config import config
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr, raw_text_required
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    HomeTimeout,
+    InputChanged,
+    NavigationCheck,
+    StaleInput,
+    raw_ocr,
+    raw_text_required,
+)
 from app.common.image_utils import ImageUtils
 from app.common.matcher import matcher
+from app.common.screen_labels import crop, screen_labels
 from app.common.signal_bus import signalBus
 from app.common.utils import random_rectangle_point
-from app.common.window_status import CaptureError, WindowStatus, get_hwnd
+from app.common.window_status import (
+    CaptureError,
+    WindowStatus,
+    game_window_title,
+    get_hwnd,
+)
 from app.modules.automation.day_refresh import DayRefresh
 from app.modules.automation.input import Input
 from app.modules.automation.screenshot import Screenshot
 from app.modules.automation.timer import Timer
+from app.modules.automation.window_input import WindowInput
 from app.modules.ocr import ocr
 
 
@@ -78,13 +94,20 @@ class Automation:
         if not self.running:
             raise RuntimeError("已停止")
 
-    def _init_input(self):
-        self.input_handler = Input(self.hwnd, self.logger, self.check_running)
+    def _init_input(self, *, keep_cursor=False):
+        if keep_cursor:
+            self.input_handler = WindowInput(self.hwnd, self.logger, self.check_running, self.window_title)
+        else:
+            self.input_handler = Input(self.hwnd, self.logger, self.check_running)
 
         def guarded(action):
             @functools.wraps(action)
             def send(*args, **kwargs):
                 self.check_running()
+                if (isinstance(self.input_handler, WindowInput) and action == self.input_handler.press_key
+                        and self.input_handler.frame is None):
+                    # “谢谢”和“接收”后原流程紧接 Esc。禁止沿用点击之前的窗口状态。
+                    self.take_screenshot()
                 return action(*args, **kwargs)
             return send
 
@@ -92,6 +115,16 @@ class Automation:
             setattr(self, name, guarded(getattr(self.input_handler, name)))
         self.mouse_up = self.input_handler.mouse_up
         self.key_up = self.input_handler.key_up
+
+    def keep_cursor(self):
+        self._init_input(keep_cursor=True)
+        self.logger.info("已开启保持光标模式，点击时临时移动游戏窗口，不切换前台")
+
+    @atoms
+    def open_base_map(self, deadline):
+        if isinstance(self.input_handler, WindowInput):
+            return self.input_handler.open_base_map(self._consume_capture(), deadline)
+        return self.verified_escape(deadline)
 
     @atoms
     def type_string(self, text):
@@ -131,17 +164,86 @@ class Automation:
         else:
             raise CaptureError(WindowStatus.MISSING)
 
+    @atoms
+    def request_login_foreground(self) -> bool:
+        """登录时仅向已连接的游戏请求一次前台。拒绝或尚未生效时由调用方等待。"""
+        hwnd = self.hwnd
+
+        def check_target():
+            if (not hwnd or self.is_starter or self.window_class != "UnrealWindow"
+                    or self.window_title not in (game_window_title(0), game_window_title(2))
+                    or hwnd != self.hwnd or hwnd != self.screenshot_hwnd
+                    or get_hwnd(self.window_title, self.window_class) != hwnd
+                    or not win32gui.IsWindow(hwnd) or win32gui.GetClassName(hwnd) != self.window_class):
+                raise CaptureError(WindowStatus.MISSING)
+            if win32gui.IsIconic(hwnd):
+                raise CaptureError(WindowStatus.MINIMIZED)
+            if not win32gui.IsWindowVisible(hwnd):
+                raise CaptureError(WindowStatus.MISSING)
+
+        try:
+            check_target()
+            if win32gui.GetForegroundWindow() == hwnd:
+                return True
+            self.check_running()
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except (Win32Error, OSError):
+                # Windows 可能拒绝激活，也可能是游戏已关闭或换窗。不能转向新句柄。
+                check_target()
+                raise
+            check_target()
+            return win32gui.GetForegroundWindow() == hwnd
+        except (Win32Error, OSError) as exc:
+            if getattr(exc, "winerror", None) in (6, 1400):
+                raise CaptureError(WindowStatus.MISSING) from None
+            return False
+        finally:
+            self.check_running()
+
     def is_home(self):
         """同一帧同时识别到两个主页锚点才允许执行依赖主页位置的操作。"""
-        return bool(self.find_element('基地', 'text', include=False,
-                                      crop=(1598 / 1920, 678 / 1080, 1661 / 1920, 736 / 1080))
-                    and self.find_element('任务', 'text', include=False,
-                                          crop=(1452 / 1920, 327 / 1080, 1529 / 1920, 376 / 1080)))
+        return (self._home_label("基地", (1598, 678, 1661, 736))
+                and self._home_label("任务", (1452, 327, 1529, 376)))
 
-    def back_to_home(self):
-        timeout = Timer(10).start()
-        deadline = time.monotonic() + 10
+    def _home_label(self, name, area):
+        if self.find_element(name, "text", include=False, crop=crop(area)):
+            return True
+        if getattr(self, "first_screenshot", None) is None:
+            return False
+        # 登录、返回大厅和物资入口共用这一判据。同帧留边只读原文，文字中心仍须位于原位置。
+        left, top, right, bottom = area
+        padded = left - 24, top - 12, right + 24, bottom + 12
+        with raw_ocr():
+            rows = self.read_text_from_crop(crop=crop(padded), is_log=False)
+        labels = screen_labels(self, rows, padded)
+        if len(labels) != 1:
+            return False
+        text, score, x, y = labels[0]
+        return text == name and .9 <= score <= 1 and left <= x <= right and top <= y <= bottom
+
+    def verified_escape(self, deadline):
+        """只对刚核对的当前帧返回一次。"""
+        stamp = self._consume_capture()
+        current = self.input_handler.last_input()
+        if current is None:
+            raise InputChanged("无法核对当前键鼠状态，已取消返回键")
+        if stamp != current:
+            raise StaleInput("返回主页时键鼠状态变化，已取消返回键")
+        if time.monotonic() >= deadline:
+            return False
+        self.press_key('esc')
+        return True
+
+    def back_to_home(self, *, route=None):
+        """指定返回路径时，由它独占所有普通导航，不对未知页补发通用操作。"""
+        seconds = 15 if route is not None else 10
+        timeout = Timer(seconds).start()
+        deadline = time.monotonic() + seconds
         refresh = DayRefresh()
+        missing = 0
+        returning = cancelled = escaped = False
+        navigation = NavigationCheck(self) if route is None else None
         while not timeout.reached():
             with raw_ocr():
                 if self.take_screenshot() is None:
@@ -150,25 +252,61 @@ class Automation:
                 return True
             was_sent = refresh.sent
             if refresh.update(self, deadline):
+                missing = 0
                 if refresh.sent and not was_sent:
                     # 实机跨日确认后会短暂黑屏。过渡期间不取图、不发输入，响应用户停止。
                     for _ in range(32):
                         self.check_running()
                         time.sleep(0.25)
                     timeout.reset()
-                    deadline = time.monotonic() + 10
+                    deadline = time.monotonic() + seconds
                 else:
                     time.sleep(0.4)
                 continue
-            if not self.click_element('app/resource/images/reward/home.png', 'image', threshold=0.5,
-                                      crop=(1580 / 1920, 18 / 1080, 1701 / 1920, 120 / 1080)):
-                if not self.click_element("取消", "text", crop=(463 / 1920, 728 / 1080, 560 / 1920, 790 / 1080)):
-                    self.press_key('esc')
+            if route is not None:
+                with raw_ocr():
+                    route.update(self, deadline)
+                time.sleep(.3)
+                continue
+            if returning:
+                # 主页键已经发出。切页时可能短暂显示旧页面或只显示背景，不再点图标或按 Esc。
+                time.sleep(.3)
+                continue
+            try:
+                with raw_ocr():
+                    # 后台模式仍由每次操作的当帧时间戳约束，不能恢复被中断的输入。
+                    if navigation.cursor is not None:
+                        navigation.check_frame()
+                    if self.click_element('app/resource/images/reward/home.png', 'image', threshold=0.5,
+                                          crop=(1580 / 1920, 18 / 1080, 1701 / 1920, 120 / 1080),
+                                          action="verified_click", deadline=deadline):
+                        returning = True
+                    elif not cancelled and self.click_element(
+                            "取消", "text", include=False, action="verified_click", deadline=deadline,
+                            crop=(463 / 1920, 728 / 1080, 560 / 1920, 790 / 1080)):
+                        cancelled = True
+                        missing = 0
+                        navigation.sent()
+                    elif not escaped and not cancelled:
+                        missing += 1
+                        if missing == 3 and time.monotonic() < deadline:
+                            if navigation.cursor is not None:
+                                navigation.check_frame()
+                            escaped = self.verified_escape(deadline)
+                            if escaped:
+                                navigation.sent()
+            except StaleInput:
+                # 只处理按下之前的鼠标移动；已点主页、跨日确认和领奖回执不走这条路径。
+                self._input_at_capture = None
+                if not navigation.discard_stale(motion_only=not isinstance(self.input_handler, WindowInput)):
+                    raise
+                missing = 0
+                continue
             # 点击取消或主页图标只代表发出操作，下一帧还需重新确认。
             time.sleep(0.5)
         if refresh.pending:
-            raise TimeoutError("跨日刷新后未确认游戏主页，已停止操作")
-        raise TimeoutError("未能确认已返回主页，停止后续操作")
+            raise HomeTimeout("跨日刷新后未确认游戏主页，已停止操作")
+        raise HomeTimeout("未能确认已返回主页，停止后续操作")
 
     @atoms
     def take_screenshot(self, crop=(0, 0, 1, 1), is_interval=True):
@@ -176,7 +314,9 @@ class Automation:
         self.first_screenshot = self.current_screenshot = self.relative_pos = None
         self.ocr_result = []
         self._input_at_capture = None
-        stamp = Input.last_input() if raw_text_required.get() else None
+        driver = getattr(self, "input_handler", None)
+        context = driver.before_capture() if isinstance(driver, WindowInput) else None
+        stamp = (context[-1] if context else Input.last_input()) if raw_text_required.get() else None
         result = self.screenshot.screenshot(self.screenshot_hwnd, (0, 0, 1, 1), self.is_starter,
                                             is_interval=is_interval)
         if not result:
@@ -187,6 +327,8 @@ class Automation:
             current, position = ImageUtils.crop_image(image, crop, self.hwnd)
         self.first_screenshot, self.current_screenshot, self.relative_pos = image, current, position
         self._input_at_capture = stamp
+        if context is not None:
+            driver.frame = context
         return result
 
     def calculate_positions(self, max_loc):
@@ -459,7 +601,9 @@ class Automation:
             "move": self.move_to,
         }
         options = {} if deadline is None else {"deadline": deadline}
-        if action == "verified_click":
+        if action in ("verified_click", "base_exit"):
+            if action == "base_exit" and isinstance(self.input_handler, WindowInput):
+                options["base_exit"] = True
             options["confirmed_input"] = self._consume_capture()
             action = "move_click"
         if action == "move_click":

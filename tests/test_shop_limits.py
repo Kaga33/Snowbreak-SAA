@@ -51,6 +51,13 @@ class QuoteTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(self.check_quote(ocr(ITEM, '购买', '数量：1', f'总价 {value} 通用银')))
 
+    def test_total_requires_its_own_currency_even_when_other_prices_are_present(self):
+        base = (ITEM, '购买', '数量 1')
+        self.assertEqual(self.check_quote(ocr(*base, '总额：100 通用银')), Quote(1, 100))
+        for extra in (('总额：100',), ('总额：100', '总价 100 通用银'), ('总额：100 数据金',),
+                      ('总额：100 通用银', '总价 100 通用银'), ('总额', '100', '通用银')):
+            self.assertIsNone(self.check_quote(ocr(*base, *extra)))
+
     def test_split_labels_need_adjacent_boxes_on_the_same_line(self):
         lines = ocr(ITEM, '购买', '单价 100 通用银') + [
             ['购买数量', 1, [[10, 30], [90, 50]]], ['2', 1, [[95, 30], [112, 50]]],

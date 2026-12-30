@@ -1,7 +1,21 @@
 """取帧状态只携带固定说明，不把原始画面、路径或系统异常传进报告。"""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 
 import win32gui
+
+quiet_blank_active = ContextVar("quiet_blank_active", default=False)
+
+
+@contextmanager
+def quiet_blank():
+    """已知场景加载期间由调用方汇报空画面。仍丢弃本帧并返回原始错误。"""
+    token = quiet_blank_active.set(True)
+    try:
+        yield
+    finally:
+        quiet_blank_active.reset(token)
 
 
 class WindowStatus(Enum):
@@ -10,7 +24,7 @@ class WindowStatus(Enum):
     MINIMIZED = (42, "游戏窗口已最小化", "请还原游戏窗口，再点“检查窗口”。")
     RESIZED = (43, "游戏窗口尺寸不稳定", "请等游戏切换分辨率或窗口模式后，再点“检查窗口”。")
     DENIED = (44, "Windows 拒绝读取游戏画面（错误 5）",
-              "请先让游戏和助手都用普通权限。若游戏需要管理员权限且你信任此版本，请退出助手，右键「先检查窗口.cmd」以管理员身份运行。若仍被拒绝，请停止操作。")
+              "请先让游戏和助手都用普通权限。若游戏需要管理员权限且你信任此版本，请退出助手，右键本次使用的助手程序以管理员身份运行，再检查窗口。若仍被拒绝，请停止操作。")
     BLANK = (45, "游戏画面为空", "请等待加载完成。若仍为空，可切换到窗口或无边框模式后再检查。")
     FAILED = (46, "无法截取游戏窗口", "请确认游戏窗口已打开、未最小化，等待画面稳定后再检查。")
     TIMEOUT = (47, "检查游戏窗口超时", "请确认游戏有响应，待画面稳定后再检查。")
@@ -34,6 +48,11 @@ class CaptureError(RuntimeError):
     def __init__(self, status):
         self.status = status if isinstance(status, WindowStatus) and status is not WindowStatus.READY else WindowStatus.FAILED
         super().__init__(self.status.title + "。" + self.status.detail)
+
+
+def keep_cursor_enabled(argv):
+    """日常默认保持光标。只有显式传入旧模式参数时才允许移动系统指针。"""
+    return "--keep-cursor" in argv or "--foreground-input" not in argv
 
 
 def game_window_title(channel):

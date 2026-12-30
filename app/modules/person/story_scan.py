@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from app.common.confirmation import ConfirmationInterrupted
+from app.common.confirmation import NavigationCheck
 from app.common.operatives import BY_CODE, canonical_code
 from app.common.screen_labels import crop, positioned_labels
 
@@ -41,17 +41,24 @@ class StoryScan:
 
     previous: tuple = ()
     last_scroll: tuple = ()
-    first_input: int | None = None
     missing: int = 0
     stuck: int = 0
+    navigation: NavigationCheck | None = None
+    recovering: bool = False
 
     def check_input(self, auto):
-        stamp = getattr(auto, "_input_at_capture", None)
-        if stamp is None or self.first_input is not None and self.first_input != stamp:
-            raise ConfirmationInterrupted("核对个人故事列表时收到键鼠输入")
-        self.first_input = stamp
+        if self.navigation is None:
+            self.navigation = NavigationCheck(auto)
+        self.navigation.check_frame()
 
-    def observe(self, cards):
+    def discard_motion(self):
+        if self.navigation is None or not self.navigation.discard_stale(motion_only=True):
+            return False
+        self.previous = ()
+        self.recovering = True
+        return True
+
+    def stable(self, cards):
         if not cards:
             self.previous = ()
             self.missing += 1
@@ -60,10 +67,21 @@ class StoryScan:
         if not _same_page(cards, self.previous):
             self.previous = cards
             return "wait"
-        self.stuck = self.stuck + 1 if _same_page(cards, self.last_scroll) else 0
-        if self.stuck >= 2:
+        self.recovering = False
+        return "ready"
+
+    def observe(self, cards):
+        state = self.stable(cards)
+        if state != "ready":
+            return state
+        if self.stuck and _same_page(cards, self.last_scroll):
             return "end"
+        return "scroll"
+
+    def scrolled(self, cards):
+        # 只有已发出的滚轮操作纳入末页判断，按下前弃帧不算重复翻页。
+        self.stuck = self.stuck + 1 if _same_page(cards, self.last_scroll) else 0
         self.last_scroll = cards
         self.previous = ()
-        self.first_input = None
-        return "scroll"
+        if self.navigation is not None:
+            self.navigation.sent()

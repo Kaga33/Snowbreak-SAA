@@ -1,11 +1,17 @@
 """当前 PC 任务奖励回执。只核对提示并关闭，绝不调用领取、导航或回退。"""
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
 
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr, unique_button
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    NavigationCheck,
+    StaleInput,
+    raw_ocr,
+    unique_button,
+)
 from app.common.screen_labels import crop, positioned_labels
 
 TITLE_AREA = (786, 16, 1134, 154)
@@ -58,9 +64,9 @@ class TaskReceipt:
     seen: bool = False
     confirmed: bool = False
     sent: bool = False
-    first_input: int | None = None
     first_complete: float | None = None
     first_ready: float | None = None
+    _navigation: NavigationCheck | None = field(default=None, init=False, repr=False)
 
     def reset_pair(self):
         # 过渡空帧打断画面连续性，但不能解除已经建立的输入保护。
@@ -74,13 +80,20 @@ class TaskReceipt:
         if view is ReceiptView.ABSENT and not self.seen:
             return False
         self.seen = True
-        stamp = getattr(auto, "_input_at_capture", None)
-        if stamp is None:
-            raise ConfirmationInterrupted("缺少道具提示的输入状态")
-        if self.first_input is None:
-            self.first_input = stamp
-        if self.first_input != stamp:
-            raise ConfirmationInterrupted("道具提示核对期间收到键鼠输入")
+        if self._navigation is None:
+            self._navigation = NavigationCheck(auto)
+        try:
+            self._navigation.check_frame()
+            return self._dismiss(auto, view, deadline)
+        except StaleInput:
+            # 只允许关闭前、同一前台发生鼠标位移时弃帧。保留动画等待起点，
+            # 但静置后必须重新取得两张完整画面，不复用先前的关闭文字框。
+            self.reset_pair()
+            if time.monotonic() >= deadline or not self._navigation.discard_stale(motion_only=True):
+                raise
+            return True
+
+    def _dismiss(self, auto, view, deadline):
         if view is not ReceiptView.READY:
             self.reset_pair()
             return True

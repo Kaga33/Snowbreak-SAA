@@ -2,7 +2,12 @@
 import time
 from enum import Enum
 
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    InputBusy,
+    raw_ocr,
+    wait_for_idle,
+)
 from app.common.window_status import CaptureError
 from app.modules.get_reward.get_reward import DAILY_TAB, PERIODIC_TAB, GetRewardModule
 from app.modules.get_reward.task_page import TaskPage
@@ -32,20 +37,11 @@ class TabResult(Enum):
 
 def wait_for_quiet(auto, *, timeout=5.0, quiet=1.0):
     """在第一张确认画面之前留出松开键鼠的时间。之后不复用失效画面。"""
-    start = unchanged = time.monotonic()
-    stamp = auto.input_handler.last_input()
-    while time.monotonic() - start < timeout:
-        auto.check_running()
-        current = auto.input_handler.last_input()
-        now = time.monotonic()
-        if current is None:
-            return TabResult.STALE
-        if current != stamp:
-            stamp, unchanged = current, now
-        elif now - unchanged >= quiet:
-            return None
-        time.sleep(.1)
-    return TabResult.BUSY
+    try:
+        stamp = wait_for_idle(auto, timeout=timeout, quiet=quiet)
+    except InputBusy:
+        return TabResult.BUSY
+    return TabResult.STALE if stamp is None else None
 
 
 def check_tabs(auto, logger, *, seconds=20, progress=None):

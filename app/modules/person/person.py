@@ -3,7 +3,12 @@ import re
 import time
 
 from app.common.config import config
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    NavigationCheck,
+    StaleInput,
+    raw_ocr,
+)
 from app.common.operatives import OPERATIVES, exact_labels, playable_codes
 from app.common.screen_labels import crop
 from app.modules.automation.timer import Timer
@@ -52,7 +57,7 @@ class PersonModule:
         try:
             for index, character in enumerate(self.character_list, 1):
                 self.report_detail = f"第 {index} 位角色定位未完成"
-                self.scroll_page(-1, self.pages)
+                self._rewind()
                 # 回到最左侧后仍有滑动动画，立即取图会跳过第一屏。
                 time.sleep(1.15)
                 outcome = self.find_person_and_quick_fight(character)
@@ -77,6 +82,32 @@ class PersonModule:
 
     def _story_tab(self):
         return self.auto.find_element("个人故事", "text", include=False, crop=TAB, is_log=False)
+
+    @raw_ocr()
+    def _rewind(self):
+        """进入故事或完成上一名角色后，回到列表左侧。只有尚未发出滚轮时才能重新核对。"""
+        scan = StoryScan(navigation=NavigationCheck(self.auto))
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            if scan.recovering and self.auto.take_screenshot() is None:
+                raise ConfirmationInterrupted("重新核对个人故事列表时截图失败")
+            try:
+                scan.check_input(self.auto)
+                if scan.recovering:
+                    cards = visible_cards(self.auto) if self._story_tab() else ()
+                    status = scan.stable(cards)
+                    if status == "unknown":
+                        raise ConfirmationInterrupted("未确认个人故事列表，已停止翻页")
+                    if status != "ready":
+                        time.sleep(.25)
+                        continue
+                self.scroll_page(-1, self.pages, deadline=min(deadline, time.monotonic() + 3))
+                return
+            except StaleInput:
+                if not scan.discard_motion():
+                    raise
+                self.report_detail = "个人故事回到首屏前检测到鼠标移动，等待重新确认列表"
+        raise ConfirmationInterrupted("重新核对个人故事列表超时")
 
     @raw_ocr()
     def enter_person(self):
@@ -111,7 +142,7 @@ class PersonModule:
             return None
         deadline = time.monotonic() + 50
         timeout = Timer(50).start()
-        scan = StoryScan()
+        scan = StoryScan(navigation=NavigationCheck(self.auto))
         state = "search"
         chip_used = False
         while not timeout.reached():
@@ -160,11 +191,24 @@ class PersonModule:
                 time.sleep(0.3)
                 continue
             self.report_detail = "未能定位所选角色"
-            scan.check_input(self.auto)
+            try:
+                scan.check_input(self.auto)
+            except StaleInput:
+                if chip_used or not scan.discard_motion():
+                    raise
+                continue
             tab = self._story_tab()
             pos = self.auto.find_element(labels, "text", include=False, crop=crop(NAMES),
                                          is_log=self.is_log) if tab else None
             if pos:
+                if scan.recovering:
+                    cards = visible_cards(self.auto)
+                    status = scan.stable(cards if any(code == person_name for _, code in cards) else ())
+                    if status == "unknown":
+                        raise ConfirmationInterrupted("鼠标移动后未确认角色位置，已停止")
+                    if status != "ready":
+                        time.sleep(.25)
+                        continue
                 self.report_detail = "未能确认个人故事剩余次数"
                 self.update_power_times()
                 if self.power_times is None:
@@ -208,7 +252,13 @@ class PersonModule:
                     self.report_detail = "个人故事列表不再移动，未找到所选角色"
                     return False
                 if action == "scroll":
-                    self.scroll_page(deadline=deadline)
+                    try:
+                        self.scroll_page(deadline=deadline)
+                    except StaleInput:
+                        if chip_used or not scan.discard_motion():
+                            raise
+                        continue
+                    scan.scrolled(cards)
                     time.sleep(.8)
                 else:
                     time.sleep(.25)

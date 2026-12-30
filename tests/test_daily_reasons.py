@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cv2  # noqa: F401  在隔离 sys.modules 前加载原生扩展，防止单独运行此测试时重复初始化。
+
 if __package__:
     from .test_daily_steps import Frames
     from .test_daily_tasks import LOGISTICS_STAGE as STAGE
@@ -45,7 +47,7 @@ class DailyReasonsTests(unittest.TestCase):
             "app.common.config": SimpleNamespace(config=self.config),
             "app.modules.automation.timer": SimpleNamespace(Timer=timer),
         }
-        with patch.dict(sys.modules, stubs):
+        with patch.dict(sys.modules, stubs), patch("app.common.confirmation.wait_for_idle", return_value=1):
             for name, cls in (("enter_game", "EnterGameModule"), ("get_reward", "GetRewardModule"),
                               ("person", "PersonModule"), ("chasm", "ChasmModule"), ("use_power", "UsePowerModule")):
                 module = runpy.run_path(str(MODULES / name / f"{name}.py"))[cls]
@@ -101,8 +103,10 @@ class DailyReasonsTests(unittest.TestCase):
 
     def test_login_needs_home_even_after_dismissing_popup(self):
         module = self.enter_game(Frames(["获得道具"], ["基地", "任务"]), self.log)
+        module.auto.input_handler = SimpleNamespace(navigation_context=Mock(return_value=(23, (10, 20))))
         self.assert_result(module, True, "已确认游戏主页")
         module.auto = Frames(["获得道具"])
+        module.auto.input_handler = SimpleNamespace(navigation_context=Mock(return_value=(23, (10, 20))))
         self.expired.side_effect = [False, True]
         self.assert_result(module, False, "主页超时")
 

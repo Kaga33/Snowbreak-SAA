@@ -8,8 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app.common.confirmation import ConfirmationInterrupted
+from app.common.confirmation import ConfirmationInterrupted, StaleInput
 from app.common.screen_labels import crop
+from app.modules.chasm.chasm import ATTEMPTS, QUICK
 from app.modules.person.story_scan import NAMES, TAB
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,13 +28,15 @@ class Frames:
         self.frame = next(self.frames)
         return True if self.frame is not None else None
 
-    def back_to_home(self):
+    def back_to_home(self, *, route=None):
         self.actions.append("home")
 
     def is_home(self):
         return "基地" in self.frame and "任务" in self.frame
 
     def find_element(self, target, kind, **kwargs):
+        if target == "快速测评" and kwargs.get("crop") == QUICK and target in self.frame:
+            return (1330, 979), (1489, 1028)
         if target == "个人故事" and kwargs.get("crop") == TAB:
             # 旧测试的“故事”简写和带剩余次数的卡片帧均表示已在底部个人故事页签。
             return "故事" in self.frame or any("/" in word for word in self.frame)
@@ -49,12 +52,22 @@ class Frames:
         return False
 
     def click_element_with_pos(self, pos, **kwargs):
+        if pos == ((1330, 979), (1489, 1028)):
+            if kwargs.get("action") != "verified_click" or not kwargs.get("deadline"):
+                raise AssertionError("快速测评必须核对本帧输入和截止时间")
+            pos = "快速测评"
         if pos == (150, 890) and (kwargs.get("action") != "verified_click" or not kwargs.get("deadline")):
             raise AssertionError("入口必须核对本帧的键鼠状态和截止时间")
         self.actions.append(pos)
         return True
 
     def read_text_from_crop(self, **kwargs):
+        if kwargs.get("crop") == crop(ATTEMPTS):
+            counts = [label for label in self.frame if label.startswith("测评次数")]
+            # 原有“快速测评”简写代表可操作的页面，显式指定次数时以该帧为准。
+            if not counts and "快速测评" in self.frame:
+                counts = ["测评次数：1/4"]
+            return [[label, .99, [[9, 8], [187, 32]]] for label in counts]
         return [[label, 1.0] for label in self.frame if "/" in label]
 
     def find_target_near_source(self, *args, **kwargs):
@@ -96,6 +109,7 @@ class DailyStepsTests(unittest.TestCase):
 
     def test_login_requires_confirmed_home_after_popup(self):
         game = Frames(["获得道具"], ["基地"], ["基地", "任务"])
+        game.input_handler = SimpleNamespace(navigation_context=Mock(return_value=(23, (10, 20))))
         self.assertIs(self.enter(game, self.log).run(), True)
         self.assertEqual(game.actions, ["获得道具"])
 
@@ -104,6 +118,7 @@ class DailyStepsTests(unittest.TestCase):
             with self.subTest(frame=frame):
                 self.expired.side_effect = [False, True]
                 game = Frames(frame)
+                game.input_handler = SimpleNamespace(navigation_context=Mock(return_value=(23, (10, 20))))
                 self.assertIs(self.enter(game, self.log).run(), False)
                 self.assertNotIn("home", game.actions)
 
@@ -152,6 +167,23 @@ class DailyStepsTests(unittest.TestCase):
         self.assertIs(module.run(), False)
         self.assertEqual(game.actions, ["home", "快速测评", "home"])
 
+    def test_chasm_zero_attempts_may_only_check_rank_rewards(self):
+        game = Frames(["快速测评", "准备作战", "测评次数：0/4", "稳定值"], ["拟境"], ["排行奖励"])
+        module = self.chasm(game, self.log)
+        module.is_in_time_range = module.is_after_wednesday_4am = Mock(return_value=True)
+        self.assertTrue(module.run())
+        self.assertEqual(game.actions, ["home", (143, 911), "home"])
+
+    def test_chasm_quick_assessment_requires_unambiguous_available_attempts(self):
+        for counts in (["测评次数：0/4"], ["测评次数：5/4"], ["测评次数：?/4"], ["测评次数：0/4", "测评次数：1/4"]):
+            with self.subTest(counts=counts):
+                game = Frames(["快速测评", *counts])
+                module = self.chasm(game, self.log)
+                module.is_in_time_range = Mock(return_value=True)
+                self.assertFalse(module.run())
+                self.assertTrue(module.halt_queue)
+                self.assertEqual(game.actions, ["home"])
+
     def test_chasm_success_checks_both_opponents_then_collects(self):
         game = Frames(
             ["快速测评"], ["确定"], ["准备作战", "稳定值"], [],
@@ -172,13 +204,32 @@ class DailyStepsTests(unittest.TestCase):
         module.is_in_time_range = Mock(return_value=True)
         module.is_after_wednesday_4am = Mock(return_value=False)
         self.assertIs(module.run(), False)
-        self.assertEqual(game.actions[-1], "home")
+        self.assertTrue(module.halt_queue)
+        self.assertEqual(game.actions, ["home", (143, 911)])
+
+    def test_chasm_does_not_reopen_entries_during_transitions(self):
+        game = Frames(["精神"], ["精神"], ["准备作战"], ["拟境"], ["拟境"], ["排行奖励"])
+        module = self.chasm(game, self.log)
+        module.is_in_time_range = Mock(return_value=True)
+        module.is_after_wednesday_4am = Mock(return_value=False)
+        self.assertTrue(module.run())
+        self.assertEqual(game.actions, ["home", "精神", (143, 911), "home"])
+
+    def test_chasm_lost_frame_after_claim_never_sends_another_input(self):
+        game = Frames(["准备作战"], ["排行奖励", "键领取"], None)
+        module = self.chasm(game, self.log)
+        module.is_in_time_range = Mock(return_value=True)
+        module.is_after_wednesday_4am = Mock(return_value=False)
+        self.assertFalse(module.run())
+        self.assertTrue(module.halt_queue)
+        self.assertIn("已点领取", module.report_detail)
+        self.assertEqual(game.actions, ["home", "键领取"])
 
     def test_recovery_failure_stops_the_queue(self):
         self.names["LineEdit_c1"] = "朝翼"
         for module_type in (self.chasm, self.person):
             with self.subTest(module=module_type.__name__):
-                game = Frames(None)
+                game = Frames(["测评次数不足"] if module_type is self.chasm else None)
                 game.back_to_home = Mock(side_effect=[True, TimeoutError("无法确认主页")])
                 module = module_type(game, self.log)
                 module.is_in_time_range = Mock(return_value=True)
@@ -259,6 +310,76 @@ class DailyStepsTests(unittest.TestCase):
         with self.assertRaises(ConfirmationInterrupted):
             self.person(game, self.log).run()
         self.assertEqual(game.actions, ["home"])
+
+    def _moving_list(self, *frames):
+        game = Frames(*frames)
+        game.input_handler = SimpleNamespace(navigation_context=Mock(return_value=(12, (1, 1))))
+        original = game.read_text_from_crop
+
+        def visible(**kwargs):
+            if kwargs["crop"] == crop(NAMES):
+                return [[name, .99, [[100 + i * 400, 25], [180 + i * 400, 58]]]
+                        for i, name in enumerate(game.frame[1:3])]
+            return original(**kwargs)
+
+        game.read_text_from_crop = visible
+        self.names["LineEdit_c1"] = "小天师"
+        return game
+
+    def test_story_rewind_and_forward_scroll_both_need_two_new_frames_after_motion(self):
+        others = ["故事", "朝翼", "夜天光"]
+        game = self._moving_list(["故事"], [], others, others, others, others, others, [], others, others,
+                                 ["故事", "小天师", "朝翼", "0/12"])
+        sent = []
+        attempts = []
+
+        def scroll(x, y, delta, **kwargs):
+            attempts.append(delta)
+            if len(attempts) in (1, 3):
+                game.input_handler.navigation_context.return_value = (12, (len(attempts) + 1, 10))
+                raise StaleInput()
+            sent.append(delta)
+            return True
+
+        game.verified_scroll = scroll
+        with patch("app.common.confirmation.wait_for_idle", return_value=1) as wait:
+            self.assertIsNone(self.person(game, self.log).run())
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(len(sent), 2)
+        self.assertGreater(sent[0], 0)
+        self.assertEqual(sent[1], -3980)
+        self.assertEqual(game.actions, ["home", "home"])
+
+    def test_story_target_after_motion_must_settle_before_using_current_count(self):
+        others = ["故事", "朝翼", "夜天光"]
+        target = ["故事", "小天师", "朝翼", "6/12", "速战"]
+        game = self._moving_list(["故事"], others, others, target, ["故事", "小天师", "朝翼", "0/12", "速战"])
+
+        def scroll(x, y, delta, **kwargs):
+            if delta < 0:
+                game.input_handler.navigation_context.return_value = (12, (12, 10))
+                raise StaleInput()
+            return True
+
+        game.verified_scroll = Mock(side_effect=scroll)
+        with patch("app.common.confirmation.wait_for_idle", return_value=1):
+            self.assertIsNone(self.person(game, self.log).run())
+        self.assertEqual(game.verified_scroll.call_count, 2)
+        self.assertEqual(game.actions, ["home", "home"])
+
+    def test_story_never_retries_resource_actions_after_motion(self):
+        game = self._moving_list(["故事"], ["故事", "小天师", "朝翼", "6/12", "速战"])
+
+        def interrupted(*args, **kwargs):
+            game.input_handler.navigation_context.return_value = (12, (12, 10))
+            raise StaleInput()
+
+        game.click_element_with_pos = Mock(side_effect=interrupted)
+        with patch("app.common.confirmation.wait_for_idle") as wait, self.assertRaises(StaleInput):
+            self.person(game, self.log).run()
+        wait.assert_not_called()
+        game.click_element_with_pos.assert_called_once()
+        self.assertEqual(game.actions, ["home", "scroll"])
 
     def test_story_confirmation_does_not_accept_purchase_or_missing_maximum(self):
         self.names["LineEdit_c1"] = "小天师"

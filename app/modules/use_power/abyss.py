@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from app.common.screen_labels import crop, positioned_labels
 
 ROUTINE_TAB = (295, 947, 548, 1078)
+BATTLE_ENTRY = (1510, 450, 1650, 530)
+ROUTINE_ENTRY = (1510, 475, 1920, 695)
 CARDS = (10, 715, 1910, 940)
 HEADING = (0, 145, 335, 270)
 BOARD = (0, 373, 1920, 735)
@@ -46,6 +48,21 @@ def _one(rows, target):
     text, score, x, y = matches[0]
     if text == target and .9 <= score <= 1:
         return Position(target, x, y)
+    return None
+
+
+def read_entry(auto, rect, name):
+    """大厅「战斗」会随背景变色。直接在原图读字，留边时仍要求文字中心位于入口内。"""
+    left, top, right, bottom = rect
+    for area in (rect, (left - 20, top - 12, min(1920, right + 20), min(1080, bottom + 12))):
+        rows = _labels(auto, area)
+        if rows is None or _blocked(rows):
+            return None
+        if any(name in row[0] for row in rows):
+            match = _one(rows, name)
+            if match and left < match.x < right and top < match.y < bottom:
+                return match
+            return None
     return None
 
 

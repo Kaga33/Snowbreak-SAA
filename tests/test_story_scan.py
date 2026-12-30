@@ -38,24 +38,35 @@ class StoryScanTests(unittest.TestCase):
         moved = ((210, "魔术师"), (589, "小天师"), (943, "蓝闪"))
         settled = ((127, "魔术师"), (498, "小天师"), (865, "蓝闪"))
         sequence = [moved, FIRST, (), FIRST, settled, NEXT, NEXT, NEXT, NEXT, NEXT, NEXT]
-        self.assertEqual([scan.observe(cards) for cards in sequence], [
+        actions = []
+        for cards in sequence:
+            actions.append(scan.observe(cards))
+            if actions[-1] == "scroll":
+                scan.scrolled(cards)
+        self.assertEqual(actions, [
             "wait", "wait", "wait", "wait", "scroll", "wait", "scroll", "wait", "scroll", "wait", "end",
         ])
 
     def test_unknown_page_is_bounded_and_does_not_reset_input_check(self):
         scan = StoryScan()
-        scan.check_input(SimpleNamespace(_input_at_capture=42))
+        auto = SimpleNamespace(_input_at_capture=42)
+        scan.check_input(auto)
         self.assertEqual([scan.observe(()) for _ in range(6)], ["wait"] * 5 + ["unknown"])
         for stamp in (None, 77):
+            auto._input_at_capture = stamp
             with self.assertRaises(ConfirmationInterrupted):
-                scan.check_input(SimpleNamespace(_input_at_capture=stamp))
+                scan.check_input(auto)
 
     def test_first_capture_after_own_scroll_starts_a_new_pair(self):
         scan = StoryScan()
-        scan.check_input(SimpleNamespace(_input_at_capture=30))
+        auto = SimpleNamespace(_input_at_capture=30)
+        scan.check_input(auto)
         self.assertEqual(scan.observe(FIRST), "wait")
         self.assertEqual(scan.observe(FIRST), "scroll")
-        scan.check_input(SimpleNamespace(_input_at_capture=40))
+        scan.scrolled(FIRST)
+        auto._input_at_capture = 40
+        scan.check_input(auto)
         self.assertEqual(scan.observe(NEXT), "wait")
+        auto._input_at_capture = 41
         with self.assertRaises(ConfirmationInterrupted):
-            scan.check_input(SimpleNamespace(_input_at_capture=41))
+            scan.check_input(auto)

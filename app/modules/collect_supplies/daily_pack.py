@@ -2,10 +2,14 @@
 import re
 from dataclasses import dataclass
 
-from app.common.screen_labels import crop, screen_labels
+import cv2
+import numpy as np
+
+from app.common.screen_labels import crop, positioned_labels, screen_labels
 
 PACK = "每日物资配给箱"
 CARD = (176, 605, 556, 783)
+REFRESH = (194, 295, 528, 625)
 DIALOG = (452, 200, 1510, 856)
 PAYMENT = (420, 678, 1530, 843)
 BUY = (1210, 705, 1480, 839)
@@ -19,8 +23,68 @@ def _labels(auto, area):
     return screen_labels(auto, rows, area)
 
 
+def cooling_down(auto):
+    """领取后仍然显示 0，卡片中央出现下一次刷新倒计时。只用于阻止点击。"""
+    return any(re.fullmatch(r"\d{1,2}[:：][0-5]\d[:：][0-5]\d", name)
+               and abs(x - 334) < 60 and abs(y - 469) < 34 for name, _, x, y in _labels(auto, REFRESH))
+
+
+def _price_labels(auto, area, scale, stretch):
+    """PC 方体数字较宽。仅调整原图比例，要求 OCR 直接输出数字，拒绝字母 O。"""
+    image = auto.first_screenshot
+    h, w = image.shape[:2]
+    x, y, r, b = area
+    patch = image[round(y*h/1080):round(b*h/1080), round(x*w/1920):round(r*w/1920)]
+    sx, sy = scale, scale * stretch
+    patch = cv2.resize(patch, None, fx=sx*1920/w, fy=sy*1080/h, interpolation=cv2.INTER_LINEAR)
+    auto.perform_ocr(image=patch, is_log=False)
+    try:
+        labels = positioned_labels(auto.ocr_result, (0, 0, 1920, 1080), patch.shape[1], patch.shape[0])
+        return [(text, score, x + cx*patch.shape[1]/1920/sx, y + cy*patch.shape[0]/1080/sy)
+                for text, score, cx, cy in labels]
+    except (TypeError, ValueError, OverflowError):
+        return []
+
+
+def _single_zero(auto, area, width, height):
+    # 额外检查整个金额区，防止 OCR 漏掉前后数字。轮廓本身不作为零价依据。
+    image = getattr(auto, "first_screenshot", None)
+    if (not isinstance(image, np.ndarray) or image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8
+            or image.shape[0] < 720 or abs(image.shape[1] / image.shape[0] - 16/9) > .02):
+        return False
+    x, y, r, b = area
+    patch = cv2.resize(image, (1920, 1080), interpolation=cv2.INTER_AREA)[y:b, x:r]
+    mask = (patch[:, :, 1:].min(axis=2) >= 175).astype(np.uint8)
+    contours, hierarchy = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if len(contours) != 2 or hierarchy[0, 1, 3] != 0:
+        return False
+    left, top, w, h = cv2.boundingRect(contours[0])
+    return (3 <= left <= 9 and abs(top + h / 2 - (b-y) / 2) <= 3
+            and abs(w-width) <= 2 and abs(h-height) <= 2
+            and cv2.contourArea(contours[1]) >= .45 * w * h)
+
+
+def _at(row, text, x, y, dx=10, dy=9):
+    value, score, cx, cy = row
+    return value == text and .9 <= score <= 1 and abs(cx-x) <= dx and abs(cy-y) <= dy
+
+
+def _pc_card(auto):
+    if not _single_zero(auto, (377, 689, 542, 735), 25, 23):
+        return False
+    for area, scale in (((166, 680, 568, 785), 1.5), ((232, 680, 551, 747), 2)):
+        price = _price_labels(auto, area, scale, 1.6)
+        if len(price) != 1 or not _at(price[0], "0", 395, 712):
+            return False
+    # 让调用方使用未缩放的原图标题框，只能点击第一张卡的标题。
+    labels = _labels(auto, CARD)
+    return len(labels) == 1 and _at(labels[0], PACK, 366, 654, 16)
+
+
 def zero_card(auto, price_rows):
     """只认第一张卡片同列的完整标题和零价。保留本次识别框供点标题。"""
+    if isinstance(price_rows, list) and not price_rows:
+        return _pc_card(auto)
     if not isinstance(price_rows, (list, tuple)) or len(price_rows) != 1:
         return False
     row = price_rows[0]
@@ -74,6 +138,38 @@ def _payment_row(auto):
     return None
 
 
+def _pc_offer(auto, labels):
+    """新版按钮把价签放在购买文字左边，左侧的 1/1 是限购次数。"""
+    def limit_and_buy(rows):
+        if len(rows) != 2:
+            return False
+        limit, buy = sorted(rows, key=lambda row: row[2])
+        return (any(_at(limit, text, 681, 764, 18) for text in ("今日限购：1/1", "今日限购:1/1"))
+                and _at(buy, "购买", 1342, 772, 14))
+
+    if not limit_and_buy([row for row in labels if row[3] >= PAYMENT[1]]):
+        return None
+    if not _single_zero(auto, (1220, 750, 1300, 798), 19, 17):
+        return None
+    price = _price_labels(auto, (1169, 738, 1303, 809), 1, 1.7)
+    combined = _price_labels(auto, (1158, 725, 1418, 824), 1, 1.8)
+    if len(price) != 1 or not _at(price[0], "0", 1235, 774) or len(combined) != 2:
+        return None
+    amount, action = sorted(combined, key=lambda row: row[2])
+    if not _at(amount, "0", 1235, 774) or not _at(action, "购买", 1342, 772, 14):
+        return None
+    # 重新识别原始交易行，保留同帧原始坐标。点击范围不得覆盖左侧购物车。
+    rows = auto.read_text_from_crop(crop=crop(PAYMENT), is_log=False)
+    original = screen_labels(auto, rows, PAYMENT)
+    if limit_and_buy(original):
+        for text, _, ((left, top), (right, bottom)) in rows:
+            if (text == "购买" and 1290 <= PAYMENT[0] + left * auto.scale_x
+                    and PAYMENT[0] + right * auto.scale_x <= 1395
+                    and 740 <= PAYMENT[1] + top * auto.scale_y and PAYMENT[1] + bottom * auto.scale_y <= 805):
+                return Offer("0", (*amount[2:], *action[2:]))
+    return None
+
+
 def read_offer(auto):
     """整张详情与独立交易行须一致，不能把背景卡片的标题配到另一件商品上。"""
     labels = _labels(auto, DIALOG)
@@ -93,6 +189,11 @@ def read_offer(auto):
         return None, "配给箱详情含其他金额或交易信息"
     offer = _payment([row for row in labels if row[3] >= PAYMENT[1]])
     if not offer:
+        if (any(_at(row, PACK, 1282, 378, 16) for row in labels)
+                and any(_at(row, "立即获得", 1239, 446, 16) for row in labels)):
+            pc = _pc_offer(auto, labels)
+            if pc:
+                return Offer(pc.price, (*titles[0], *pc.points)), ""
         return None, "未确认零价和购买按钮在同一行"
     # 最后一次识别保留完整交易行中的购买框，点击时不重新读小区域。
     row_offer = _payment_row(auto)

@@ -121,6 +121,33 @@ class CaptureTests(unittest.TestCase):
             frame[100:250, 25:300] = 125
             self.assertFalse(screenshot._blank_frame(frame))
 
+    def test_login_wait_only_quiets_blank_logging_and_still_invalidates_the_frame(self):
+        self.pixels.return_value = bytes(self.image.nbytes)
+        auto = automation.Automation.__new__(automation.Automation)
+        auto.running, auto.paused, auto.is_starter = True, False, False
+        auto.hwnd = auto.screenshot_hwnd = 72
+        auto.current_screenshot = auto.first_screenshot = self.image
+        auto.ocr_result, auto._input_at_capture = ["old"], 42
+        auto.screenshot = self.screen
+        with self.assertRaises(CaptureError) as ctx, window_status.quiet_blank():
+            auto.take_screenshot(is_interval=False)
+        self.assertIs(ctx.exception.status, WindowStatus.BLANK)
+        self.assertIsNone(auto.current_screenshot)
+        self.assertIsNone(auto.first_screenshot)
+        self.assertIsNone(auto._input_at_capture)
+        self.assertEqual(auto.ocr_result, [])
+        self.screen.logger.error.assert_not_called()
+        self.assertIsNone(self.grab())
+        self.assertIs(self.screen.failure, WindowStatus.BLANK)
+        self.screen.logger.error.assert_called_once()
+        self.screen.logger.reset_mock()
+        self.gui.IsIconic.return_value = True
+        with window_status.quiet_blank():
+            self.assertIsNone(self.grab())
+        self.assertIs(self.screen.failure, WindowStatus.MINIMIZED)
+        self.screen.logger.error.assert_called_once()
+        self.crop.assert_not_called()
+
     def test_capture_exception_reaches_home_before_ocr_or_input_and_clears_stale_image(self):
         auto = automation.Automation.__new__(automation.Automation)
         auto.running, auto.paused, auto.is_starter = True, False, False

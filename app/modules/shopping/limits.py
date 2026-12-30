@@ -44,8 +44,8 @@ class Quote(NamedTuple):
 
 
 _FULLWIDTH = str.maketrans('０１２３４５６７８９，：￥', '0123456789,:¥')
-_UNSAFE = re.compile(r'数据金|比特金|充值|付费|人民币|代币|金币|兑换|折扣|免费|不足|[¥$€£%]|RMB|CNY|USD', re.IGNORECASE)
-_FIELD = re.compile(r'^(购买数量|数量|单价|购买总价|总价|合计|总计|总金额|花费|消耗|需支付)\s*:?\s*(.*)$')
+UNSAFE_PAYMENT = re.compile(r'数据金|比特金|充值|付费|人民币|代币|金币|兑换|折扣|免费|不足|[¥￥$€£%]|RMB|CNY|USD', re.IGNORECASE)
+_FIELD = re.compile(r'^(购买数量|数量|单价|购买总价|总价|合计|总计|总金额|总额|花费|消耗|需支付)\s*:?\s*(.*)$')
 _AMOUNT = re.compile(r'(?:通用银\s*([0-9,]+)|([0-9,]+)\s*通用银)')
 _NUMBER = re.compile(r'[1-9][0-9]{0,7}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}')
 
@@ -81,7 +81,7 @@ def _fields(lines):
         match = _FIELD.fullmatch(text)
         if not match:
             # 另一处金额或缺损的字段不能被当作无关行忽略。
-            if re.search(r'通用银|数量|单价|总价|合计|总计|总金额|价格|支付|花费|消耗|[0-9]', text):
+            if re.search(r'通用银|数量|单价|总价|合计|总计|总金额|总额|价格|支付|花费|消耗|[0-9]', text):
                 return None
             continue
         label, value = match.groups()
@@ -112,6 +112,27 @@ def _fields(lines):
     return values
 
 
+def read_total_row(rows):
+    """只接受同一行、从左向右紧邻的总额、明确币名和金额。位置范围由调用端核对。"""
+    if not 1 <= len(rows) <= 3:
+        return None
+    try:
+        fields = []
+        for text, score, box in rows:
+            if not isinstance(text, str) or type(score) not in (float, int) or not .9 <= score <= 1:
+                return None
+            if fields and not _adjacent(fields[-1][2], box):
+                return None
+            fields.append((text.translate(_FULLWIDTH).strip(), score, box))
+        line = ''.join(field[0] for field in fields)
+        if not line.startswith("总额") or not _AMOUNT.fullmatch(line[2:].strip().lstrip(':').strip()):
+            return None
+        values = _fields(fields)
+    except (TypeError, ValueError):
+        return None
+    return values.get('total') if values else None
+
+
 def read_quote(ocr, item, product_names, expected_unit=None):
     """失败时仅返回固定提示。单价可以由首帧单件总价确定，后续帧须按同一单价核对。"""
     lines = []
@@ -125,7 +146,7 @@ def read_quote(ocr, item, product_names, expected_unit=None):
         lines.append((text, confidence, box))
     labels = [text for text, _, _ in lines]
     compact = re.sub(r'\s+', '', ''.join(labels))
-    if _UNSAFE.search(compact):
+    if UNSAFE_PAYMENT.search(compact):
         return None, '出现其他币种或消费提示'
     # 列表可能透过详情页露出旧品名。另一个带前缀、后缀或被切分的标题同样视为冲突。
     if (item not in product_names or labels.count(item) != 1 or compact.count(item) != 1

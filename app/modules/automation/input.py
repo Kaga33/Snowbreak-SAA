@@ -8,7 +8,7 @@ import win32api
 import win32con
 import win32gui  # 不能删
 
-from app.common.confirmation import ConfirmationInterrupted
+from app.common.confirmation import InputChanged, StaleInput
 from app.common.logger import logger
 
 # from pynput import mouse
@@ -165,10 +165,17 @@ class Input:
     def last_input():
         return win32api.GetLastInputInfo()
 
+    def navigation_context(self):
+        """只在游戏处于前台时判断光标是否保持原位，不记录窗口或光标数据。"""
+        if self.hwnd and self.hwnd == win32gui.GetForegroundWindow():
+            return self.hwnd, win32api.GetCursorPos()
+        return None
+
     @contextmanager
     def _cursor_at(self, x, y, time_out, *, confirmed_input=None, deadline=None):
         """任务截止时让调用方跳过点击。鼠标本身长时间忙碌仍按原逻辑报错。"""
         wait_until = time.monotonic() + time_out
+        check_focus = confirmed_input is not None and self.hwnd == win32gui.GetForegroundWindow()
         if deadline is not None:
             wait_until = min(wait_until, deadline)
         while time.monotonic() < wait_until:
@@ -176,8 +183,16 @@ class Input:
             busy = self.is_mouse_in_use(last_position)
             if self.check_running:
                 self.check_running()
-            if confirmed_input is not None and (busy or confirmed_input != self.last_input()):
-                raise ConfirmationInterrupted("确认期间检测到键鼠活动，已取消点击")
+            if confirmed_input is not None:
+                if check_focus and self.hwnd != win32gui.GetForegroundWindow():
+                    raise InputChanged("定位时游戏失去焦点，已取消输入")
+                current_input = self.last_input()
+                if current_input is None:
+                    raise InputChanged("无法核对当前键鼠状态，已取消输入")
+                if busy:
+                    raise StaleInput("确认期间检测到鼠标移动，已取消点击")
+                if confirmed_input != current_input:
+                    raise StaleInput("确认期间输入时间变化，已取消点击")
             if deadline is not None and time.monotonic() >= deadline:
                 break
             if busy:
@@ -185,6 +200,8 @@ class Input:
             if not win32gui.IsWindow(self.hwnd) or win32gui.IsIconic(self.hwnd):
                 raise RuntimeError("游戏窗口不可用，取消输入")
             current_pos = win32api.GetCursorPos()
+            if confirmed_input is not None and current_pos != last_position:
+                raise StaleInput("按下前鼠标位置已变化，已取消输入")
             screen_pos = win32gui.ClientToScreen(self.hwnd, (int(x), int(y)))
             if deadline is not None and time.monotonic() >= deadline:
                 break

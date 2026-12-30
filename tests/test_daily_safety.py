@@ -142,6 +142,21 @@ class AutomationSafety(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.auto.find_element.call_args_list], ["基地", "任务"] * 2)
         self.assertTrue(all(c.kwargs["include"] is False for c in self.auto.find_element.call_args_list))
 
+    def test_padded_home_recognition_still_requires_an_exact_unique_label_at_its_original_position(self):
+        self.auto.scale_x = self.auto.scale_y = 1
+        self.auto.first_screenshot = np.ones((1080, 1920, 3))
+        self.auto.find_element = Mock(side_effect=lambda name, *_args, **_kwargs: name == "基地")
+        self.auto.read_text_from_crop = Mock()
+        row = ["任务", .99, [[37, 21], [87, 45]]]
+        with raw_ocr():
+            self.auto.read_text_from_crop.return_value = [row]
+            self.assertTrue(self.auto.is_home())
+            for rows in ([], [row, row], [["住务", *row[1:]]], [["任务", .899, row[2]]],
+                         [["任务", .99, [[0, 19], [32, 45]]]], [["任务奖励", *row[1:]]]):
+                self.auto.read_text_from_crop.return_value = rows
+                self.assertFalse(self.auto.is_home())
+        self.auto.screenshot.screenshot.assert_not_called()
+
     def test_cancel_button_does_not_mean_home(self):
         self.auto.take_screenshot = Mock()
         self.auto.read_text_from_crop = Mock(return_value=[])
@@ -152,7 +167,7 @@ class AutomationSafety(unittest.TestCase):
         self.assertEqual(self.auto.take_screenshot.call_count, 2)
         self.auto.press_key.assert_not_called()
 
-    def test_repeated_home_icon_still_times_out(self):
+    def test_repeated_home_icon_only_clicks_once_and_still_times_out(self):
         self.auto.take_screenshot = Mock()
         self.auto.read_text_from_crop = Mock(return_value=[])
         self.auto.click_element = Mock(return_value=True)
@@ -161,7 +176,39 @@ class AutomationSafety(unittest.TestCase):
             timer.return_value.start.return_value.reached.side_effect = [False, False, True]
             with self.assertRaises(TimeoutError):
                 self.auto.back_to_home()
-        self.assertEqual(self.auto.click_element.call_count, 2)
+        self.auto.click_element.assert_called_once()
+        self.assertEqual(self.auto.click_element.call_args.kwargs["action"], "verified_click")
+
+    def test_return_animation_with_missing_controls_never_opens_the_exit_prompt(self):
+        for clicked in (False, True):
+            with self.subTest(home_button=clicked):
+                self.auto.take_screenshot = Mock()
+                self.auto.read_text_from_crop = Mock(return_value=[])
+                self.auto.click_element = Mock(return_value=clicked)
+                self.auto.is_home = Mock(side_effect=[False] * (5 if clicked else 2) + [True])
+                self.auto.press_key = Mock()
+                self.assertTrue(self.auto.back_to_home())
+                self.auto.press_key.assert_not_called()
+                if clicked:
+                    self.auto.click_element.assert_called_once()
+
+    def test_return_key_waits_for_fresh_frames_and_never_repeats_on_unchanged_page(self):
+        self.auto.take_screenshot = Mock()
+        self.auto.read_text_from_crop = Mock(return_value=[])
+        self.auto.click_element = Mock(return_value=False)
+        self.auto.is_home = Mock(side_effect=[False] * 6 + [True])
+        self.auto.press_key = Mock()
+        self.auto._input_at_capture = 91
+        self.auto.input_handler = Mock()
+        self.auto.input_handler.last_input.return_value = 91
+        self.assertTrue(self.auto.back_to_home())
+        self.auto.press_key.assert_called_once_with("esc")
+        self.auto.is_home = Mock(return_value=False)
+        self.auto.press_key.reset_mock()
+        self.auto._input_at_capture = 92
+        with self.assertRaises(ConfirmationInterrupted):
+            self.auto.back_to_home()
+        self.auto.press_key.assert_not_called()
 
     def _prepare_refresh(self):
         self.auto.take_screenshot = Mock()

@@ -234,6 +234,39 @@ class DailyModes(unittest.TestCase):
             self.assertIn("主页", worker.report.as_text())
             self.assertNotIn("private screen", worker.report.as_text())
 
+    def test_supplies_stage_and_previous_gift_are_visible_without_exception_text(self):
+        for failure, phrase in ((None, "未确认主页"), (home.InputBusy, "键鼠空闲超时"),
+                                (home.InputChanged, "键鼠状态发生变化"),
+                                (home.ConfirmationInterrupted, "画面或键鼠状态")):
+            with self.subTest(failure=failure):
+                self.log.reset_mock()
+                worker = self.worker([("领取物资", home.CollectSuppliesModule), ("商店购买", home.ShoppingModule)])
+                worker.auto.back_to_home.return_value = True
+
+                def gift(task):
+                    task.friend_note = "已点好友收赠"
+                    return True
+
+                def station(task, failure=failure):
+                    if failure:
+                        raise failure("PRIVATE_INPUT")
+                    task.report_detail = task._summary("供应站入口处未确认主页，已停止")
+                    task.halt_queue = True
+                    return False
+
+                with patch.object(home.CollectSuppliesModule, "friends_power", gift), \
+                        patch.object(home.CollectSuppliesModule, "station_power", station), \
+                        patch.object(home.ShoppingModule, "run") as purchase:
+                    worker.run()
+                purchase.assert_not_called()
+                self.assertEqual(worker.auto.back_to_home.call_count, 2)
+                self.assertEqual([row.state for row in worker.report.rows], ["未完成", "未执行"])
+                for text in (worker.report.as_text(), str(self.log.warning.call_args_list)):
+                    self.assertIn("供应站", text)
+                    self.assertIn("已点好友收赠", text)
+                    self.assertIn(phrase, text)
+                    self.assertNotIn("PRIVATE_INPUT", text)
+
     def test_sync_server_and_lock_both_channel_controls_during_preparation(self):
         window = MainWindow(self_check=True)
         self.addCleanup(window.close)
@@ -743,6 +776,41 @@ class DailyModes(unittest.TestCase):
         self.assertEqual(worker.report.rows[0].detail, "未能确认游戏主页")
         self.assertNotIn("错误 5", worker.report.as_text())
         self.assertNotIn("private", worker.report.as_text())
+
+    def test_unconfirmed_rank_does_not_trigger_generic_recovery_or_later_tasks(self):
+        later = Mock()
+        worker = self.worker([("精神拟境", home.ChasmModule), ("任务奖励", later)])
+        worker.auto.take_screenshot.return_value = None
+        with patch.object(home.ChasmModule, "is_in_time_range", return_value=True), \
+                patch.object(home.ChasmModule, "chasm", return_value=True):
+            worker.run()
+        worker.auto.back_to_home.assert_called_once_with()
+        later.assert_not_called()
+        self.assertEqual([r.state for r in worker.report.rows], ["未完成", "未执行"])
+        self.assertIn("排行奖励截图失败", worker.report.rows[0].detail)
+
+    def test_stop_or_capture_loss_after_rank_claim_keeps_pending_result(self):
+        for stopping in (True, False):
+            later = Mock()
+            worker = self.worker([("精神拟境", home.ChasmModule), ("任务奖励", later)])
+
+            def capture(worker=worker, stopping=stopping):
+                if worker.auto.click_element.called:
+                    if stopping:
+                        worker.stop()
+                    raise CaptureError(WindowStatus.BLANK)
+                return True
+
+            worker.auto.take_screenshot.side_effect = capture
+            with patch.object(home.ChasmModule, "is_in_time_range", return_value=True), \
+                    patch.object(home.ChasmModule, "chasm", return_value=True), patch("time.sleep"):
+                worker.run()
+            self.assertEqual(worker.outcome, "stopped" if stopping else "failed")
+            self.assertIn("已点领取", worker.report.rows[0].detail)
+            self.assertIn("未确认", worker.report.rows[0].detail)
+            worker.auto.back_to_home.assert_called_once_with()
+            worker.auto.click_element.assert_called_once()
+            later.assert_not_called()
 
     def test_ordered_report_includes_prechecks_and_module_reasons_without_private_text(self):
         config.CheckBox_buy_3.value = True

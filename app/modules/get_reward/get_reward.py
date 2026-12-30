@@ -1,7 +1,13 @@
 import time
 
 from app.common.config import config
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr, unique_button
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    NavigationCheck,
+    StaleInput,
+    raw_ocr,
+    unique_button,
+)
 from app.modules.automation.timer import Timer
 from app.modules.get_reward import task_sidebar
 from app.modules.get_reward.task_page import (
@@ -240,6 +246,7 @@ class GetRewardModule:
         self.pending = None
         self.seen = set()
         self.claimed = set()
+        navigation = NavigationCheck(self.auto)
         quiet_page = last_tab = None
         while not timer.reached():
             previous_quiet, quiet_page = quiet_page, None
@@ -265,8 +272,10 @@ class GetRewardModule:
                 return False
             if not self.entry_clicks:
                 # 预检后页面也可能发生变化，必须按当前截图再次确认主页。
-                if not self.sidebar and page is TaskPage.UNKNOWN and self.auto.is_home() and self._click("任务", ENTRY):
-                    self.entry_clicks = 1
+                with navigation.entrance_attempt():
+                    if (not self.sidebar and page is TaskPage.UNKNOWN and self.auto.is_home()
+                            and self._click("任务", ENTRY)):
+                        self.entry_clicks = 1
                 time.sleep(.4)
                 continue
 
@@ -303,7 +312,8 @@ class GetRewardModule:
                     self.home_frames = 0
                     self.saw_tab = True
                 elif not self.conflict:
-                    self._check_entry()
+                    with navigation.entrance_attempt():
+                        self._check_entry()
                 time.sleep(.25)
                 continue
             if page is TaskPage.DAILY and self.periodic_selected:
@@ -319,9 +329,10 @@ class GetRewardModule:
 
             if self.sidebar and page is TaskPage.PERIODIC and not self.periodic_selected:
                 # 游戏可能记住上次打开的标签。始终先检查日常，再检查定期。
-                if not self.requested_daily and not self.seen and self._click("日常", DAILY_TAB):
-                    self.requested_daily = True
-                    self.logger.info("当前选中定期，先切回日常")
+                with navigation.entrance_attempt():
+                    if not self.requested_daily and not self.seen and self._click("日常", DAILY_TAB):
+                        self.requested_daily = True
+                        self.logger.info("当前选中定期，先切回日常")
                 time.sleep(.3)
                 continue
 
@@ -349,7 +360,13 @@ class GetRewardModule:
             self.pending = None
             if page is TaskPage.PERIODIC:
                 return self._finish()
-            self._inspect_daily()
+            try:
+                self._inspect_daily()
+            except StaleInput:
+                if self.pending or not navigation.discard_stale():
+                    raise
+                quiet_page = last_tab = None
+                continue
             if self.pending or self.periodic_selected:
                 quiet_page = None
 

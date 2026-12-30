@@ -5,9 +5,15 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import Mock, patch
 
-from app.common.confirmation import ConfirmationInterrupted
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    InputBusy,
+    InputChanged,
+    StaleInput,
+)
 from app.common.screen_labels import crop
 from app.modules.use_power.abyss import BOARD, LOWER, read_map
 from app.modules.use_power.abyss import HEADING as MAP_TITLE
@@ -17,6 +23,8 @@ TASK_HOME = {"buttons": ["任务"], "visible": ["主页"]}
 DAILY_TAB = {"visible": ["日常"], "buttons": ["定期"]}
 WEEKLY_PAGE = {"visible": ["定期"]}
 ROUTINE = {"visible": [("常规行动", 391, 1024)]}
+BATTLE = {"visible": ["主页", ("战斗", 1586, 493)]}
+MENU = {"visible": [*BATTLE["visible"], ("常规行动", 1710, 561)]}
 CARD = {"visible": [*ROUTINE["visible"], ("后勤获取", 960, 740), ("浴火之战", 959, 820)]}
 HEADING = ("浴火之战", 132, 209)
 FIRST_MAP = {"visible": [HEADING, ("普通", 610, 607), ("困难", 1024, 494),
@@ -37,6 +45,7 @@ class Frames:
         self.actions = []
         self.targets = []
         self.verified_scroll = Mock(return_value=True)
+        self.input_handler = SimpleNamespace(navigation_context=Mock(return_value=None))
 
     def take_screenshot(self):
         self.frame = next(self.frames)
@@ -112,7 +121,7 @@ class Frames:
 
 class DailyTasksTests(unittest.TestCase):
     STAGE = LOGISTICS_STAGE
-    START = {"buttons": ["速战"]}
+    START: ClassVar = {"buttons": ["速战"]}
     DIALOG = QUICK_DIALOG
 
     def setUp(self):
@@ -130,6 +139,9 @@ class DailyTasksTests(unittest.TestCase):
             "app.common.config": SimpleNamespace(config=self.config),
             "app.modules.automation.timer": SimpleNamespace(Timer=timer),
         }
+        idle = patch("app.common.confirmation.wait_for_idle", return_value=1)
+        self.idle = idle.start()
+        self.addCleanup(idle.stop)
         with patch.dict(sys.modules, stubs):
             power = runpy.run_path(str(ROOT / "app/modules/use_power/use_power.py"))
             reward = runpy.run_path(str(ROOT / "app/modules/get_reward/get_reward.py"))
@@ -251,9 +263,129 @@ class DailyTasksTests(unittest.TestCase):
 
     def test_repeated_battle_button_cannot_bypass_timeout(self):
         self.timeout.side_effect = [False, False, True]
-        auto = Frames(*([{"buttons": ["战斗"], "visible": ["主页"]}] * 2))
-        self.assertFalse(self.power(auto, self.log).run())
+        auto = Frames(BATTLE, BATTLE)
+        module = self.power(auto, self.log)
+        self.assertFalse(module.run())
+        self.assertEqual(auto.actions, ["home", (1586, 493)])
+        self.assertIn("已点「战斗」", module.report_detail)
         self.log.error.assert_called_once_with("刷常规后勤超时")
+
+    def test_battle_and_menu_click_once_through_lag_and_visible_home_anchors(self):
+        auto = Frames(BATTLE, BATTLE, {}, MENU, MENU, {}, *self.STAGE, {"visible": ["恢复感知"]})
+        self.assertTrue(self.power(auto, self.log).run())
+        self.assertEqual(auto.actions, ["home", (1586, 493), (1710, 561), "浴火之战", "深渊", "esc", "home"])
+        self.idle.assert_called_once_with(auto, timeout=3, quiet=.5)
+
+    def test_open_menu_with_visible_lobby_does_not_toggle_battle(self):
+        auto = Frames(MENU, MENU, *self.STAGE, {"visible": ["恢复感知"]})
+        self.assertTrue(self.power(auto, self.log).run())
+        self.assertEqual(auto.actions, ["home", (1710, 561), "浴火之战", "深渊", "esc", "home"])
+
+    def test_entrance_rejects_wrong_pages_duplicate_controls_and_outside_text(self):
+        self.timeout.side_effect = [False] * 5 + [True]
+        auto = Frames({"visible": [("战斗", 1586, 493)]}, {"visible": [("常规行动", 1710, 561)]},
+                      {"visible": ["主页", ("活动战斗", 1586, 493)]},
+                      {"visible": ["主页", ("战斗", 1586, 493), ("战斗", 1612, 493)]},
+                      {"visible": ["主页", ("战斗", 1586, 531)]})
+        self.assertFalse(self.power(auto, self.log).run())
+        self.assertEqual(auto.actions, ["home"])
+
+    def test_entrance_input_change_and_capture_loss_abort_before_any_further_click(self):
+        for frames, message, sent in (((dict(BATTLE, stamp=2),), "大厅", []),
+                                      ((BATTLE, {}, dict(MENU, stamp=2)), "右侧", [(1586, 493)]),
+                                      ((BATTLE, MENU, {}, dict(ROUTINE, stamp=2)), "底部",
+                                       [(1586, 493), (1710, 561)])):
+            auto = Frames(*frames)
+            module = self.power(auto, self.log)
+            with self.assertRaises(InputChanged):
+                module.run()
+            self.assertIn(message, module.report_detail)
+            self.assertEqual(auto.actions, ["home", *sent])
+        auto = Frames(BATTLE, None)
+        self.assertFalse(self.power(auto, self.log).run())
+        self.assertEqual(auto.actions, ["home", (1586, 493)])
+        self.idle.side_effect = InputBusy()
+        auto = Frames()
+        with self.assertRaises(InputBusy):
+            self.power(auto, self.log).run()
+        self.assertEqual(auto.actions, ["home"])
+
+    def test_stale_navigation_without_pointer_change_rechecks_new_frame_before_click(self):
+        shifted = {"visible": ["主页", ("战斗", 1610, 500)], "stamp": 2}
+        auto = Frames(BATTLE, {"stamp": 2}, shifted, MENU, *self.STAGE, {"visible": ["恢复感知"]})
+        auto.input_handler.navigation_context.return_value = (10, (10, 10))
+        self.idle.side_effect = [1, 2]
+        original = auto.click_element_with_pos
+
+        def reject_old_frame(point, **kwargs):
+            if point == (1586, 493):
+                raise StaleInput()
+            return original(point, **kwargs)
+
+        auto.click_element_with_pos = reject_old_frame
+        self.assertTrue(self.power(auto, self.log).run())
+        self.assertEqual(auto.actions, ["home", (1610, 500), (1710, 561), "浴火之战", "深渊", "esc", "home"])
+        self.assertEqual(self.idle.call_count, 2)
+
+    def test_continued_interference_cursor_motion_and_changed_foreground_stop_navigation(self):
+        context = (10, (10, 10))
+        for changed in (None, context, (15, (10, 10)), (10, (20, 20))):
+            with self.subTest(changed=changed):
+                self.idle.side_effect = [1, 2]
+                auto = Frames(dict(BATTLE, stamp=2), dict(BATTLE, stamp=3))
+                auto.input_handler.navigation_context.side_effect = [context, changed] + [context] * 8
+                with self.assertRaises(InputChanged):
+                    self.power(auto, self.log).run()
+                self.assertEqual(auto.actions, ["home"])
+
+    def test_stationary_after_movement_rechecks_new_lobby_and_never_reopens_routine(self):
+        # 从旧大厅坐标移开，过渡页不能点击。进入常规行动后再次移动只影响页签核对。
+        shifted = {"visible": ["主页", ("战斗", 1610, 500)], "stamp": 2}
+        auto = Frames(BATTLE, {"stamp": 2}, shifted, MENU, ROUTINE, dict(ROUTINE, stamp=3),
+                      *self.STAGE[1:], {"visible": ["恢复感知"]})
+        auto.input_handler.navigation_context.return_value = (10, (10, 10))
+        self.idle.side_effect = [1, 2, 3]
+        original = auto.click_element_with_pos
+
+        def move(point, **kwargs):
+            if point == (1586, 493):
+                auto.input_handler.navigation_context.return_value = (10, (11, 20))
+                raise StaleInput()
+            if point == (1710, 561):
+                auto.input_handler.navigation_context.return_value = (10, (30, 50))
+            return original(point, **kwargs)
+
+        auto.click_element_with_pos = move
+        self.assertTrue(self.power(auto, self.log).run())
+        self.assertEqual(auto.actions, ["home", (1610, 500), (1710, 561), "浴火之战", "深渊", "esc", "home"])
+        self.assertEqual(self.idle.call_count, 3)
+        for call in self.idle.call_args_list[1:]:
+            self.assertEqual(call.kwargs, {"timeout": 5, "quiet": .6, "foreground": 10})
+
+    def test_interruption_before_menu_click_reports_target(self):
+        auto = Frames(BATTLE, MENU)
+        auto.click_element_with_pos = Mock(side_effect=[True, InputChanged()])
+        module = self.power(auto, self.log)
+        with self.assertRaises(InputChanged):
+            module.run()
+        self.assertIn("未能点击「常规行动」", module.report_detail)
+        for call in auto.click_element_with_pos.call_args_list:
+            self.assertEqual(call.kwargs["action"], "verified_click")
+            self.assertTrue(call.kwargs["deadline"])
+
+    def test_navigation_cannot_renew_twice_or_reset_a_lost_foreground(self):
+        context = (10, (10, 10))
+        auto = Frames(BATTLE, BATTLE, MENU)
+        auto.input_handler.navigation_context.return_value = context
+        auto.click_element_with_pos = Mock(side_effect=[StaleInput(), True, StaleInput()])
+        with self.assertRaises(StaleInput):
+            self.power(auto, self.log).run()
+        self.assertEqual(self.idle.call_count, 2)
+        auto = Frames(BATTLE, MENU)
+        auto.input_handler.navigation_context.side_effect = [context, context, None]
+        with self.assertRaises(InputChanged):
+            self.power(auto, self.log).run()
+        self.assertEqual(auto.actions, ["home", (1586, 493)])
 
     def test_missing_stage_stops_after_six_scrolls(self):
         auto = Frames(*([ROUTINE] * 15))
@@ -423,6 +555,19 @@ class DailyTasksTests(unittest.TestCase):
         self.assertNotIn("速战完成", task.report_detail)
         self.assertEqual(auto.actions.count("开始作战"), 1)
 
+    def test_abyss_waits_for_empty_transition_without_reselecting_maximum(self):
+        one = {"visible": [*self.DIALOG["visible"][:3], ("1", 906, 717), ("-40", 1010, 374)]}
+        auto = Frames(*self.STAGE, self.START, one, {}, one, {"buttons": ["完成"]}, {}, {}, {})
+        task = self.power(auto, self.log)
+        self.assertTrue(task.run())
+        self.assertEqual(task._quick_cost, 40)
+        self.assertEqual(auto.actions.count("最大"), 1)
+        self.assertEqual(auto.actions.count("开始作战"), 1)
+        for after in (({}, {}, {}), ({}, {"visible": [("兑换", 997, 482)]}), ({}, None)):
+            auto = Frames(*self.STAGE, self.START, one, *after)
+            self.assertFalse(self.power(auto, self.log).run())
+            self.assertNotIn("开始作战", auto.actions)
+
     def test_quick_actions_must_be_unique_exact_and_correctly_positioned(self):
         for index, prefix, label in ((1, (), "最大"), (2, (self.DIALOG,), "开始作战")):
             visible = self.DIALOG["visible"]
@@ -452,7 +597,7 @@ class DailyTasksTests(unittest.TestCase):
     def test_unrelated_or_lost_quick_battle_dialog_never_confirms(self):
         auto = Frames(
             *self.STAGE, self.START,
-            {"visible": ["准备作战"]}, self.DIALOG, {},
+            {"visible": ["准备作战"]}, self.DIALOG, {}, {}, {},
         )
         self.assertFalse(self.power(auto, self.log).run())
         self.assertEqual(auto.actions, ["home", "浴火之战", "深渊", "速战", "最大"])

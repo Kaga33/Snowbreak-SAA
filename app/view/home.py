@@ -22,12 +22,19 @@ from qfluentwidgets import (
 )
 
 from app.common.config import config
-from app.common.confirmation import ConfirmationInterrupted
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    DeliveryUncertain,
+    HomeTimeout,
+    InputBusy,
+    InputChanged,
+    WindowNotMovable,
+)
 from app.common.daily_report import REPORT_PATH, RunReport
 from app.common.logger import logger, original_stderr, original_stdout
 from app.common.operatives import BY_CODE, SLOT_KEYS, ordered_codes, playable_codes
 from app.common.utils import get_start_arguments, is_exist_snowbreak, resolve_game_exe
-from app.common.window_status import CaptureError, WindowStatus
+from app.common.window_status import CaptureError, WindowStatus, keep_cursor_enabled
 from app.modules.base_task.base_task import BaseTask
 from app.modules.chasm.chasm import ChasmModule
 from app.modules.collect_supplies.collect_supplies import (
@@ -99,6 +106,7 @@ def daily_queue(selected, log, *, collect_only=False, report=None):
 
 class StartThread(QThread, BaseTask):
     progress = pyqtSignal(str, str)
+    login_progress = pyqtSignal(str)
 
     def __init__(self, tasks, report=None):
         super().__init__()
@@ -108,6 +116,14 @@ class StartThread(QThread, BaseTask):
         )
         self.cancelled = Event()
         self.outcome = "failed"
+
+    def init_auto(self, name):
+        """只为日常队列配置输入。检查窗口、小工具及离线画面都不连接窗口输入。"""
+        if not super().init_auto(name):
+            return False
+        if keep_cursor_enabled(sys.argv):
+            self.auto.keep_cursor()
+        return True
 
     def stop(self):
         self.cancelled.set()
@@ -137,18 +153,22 @@ class StartThread(QThread, BaseTask):
                 self.progress.emit(name, "执行中")
                 self.logger.info("当前任务：%s", name)
                 current = module(self.auto, self.logger)
+                if isinstance(current, EnterGameModule):
+                    current.on_login_progress = self.login_progress.emit
                 result = current.run()
                 if self.cancelled.is_set():
                     return
                 state = "已完成" if result is True else "未完成" if result is False else "已跳过"
                 self.report.record(name, state, getattr(current, "report_detail", ""))
-                halt = isinstance(current, CollectSuppliesModule) and current.halt_queue
+                halt = isinstance(current, (CollectSuppliesModule, ChasmModule, ShoppingModule)) and current.halt_queue
+                if result is False and isinstance(current, (CollectSuppliesModule, ChasmModule)) and current.report_detail:
+                    self.logger.warning("%s：%s", name, current.report_detail)
                 current = None
                 self.progress.emit(name, state)
                 if result is False:
                     failed.append(name)
                     if halt:
-                        reason = "物资领取中断，已停止后续操作，请核对当前页面"
+                        reason = f"{name}中断，已停止后续操作，请核对当前页面"
                         break
                     if module is GetRewardModule:
                         # 领奖是最后一项。保留失败现场，避免对未确认的画面继续发送返回键。
@@ -192,12 +212,31 @@ class StartThread(QThread, BaseTask):
                     if row.state == "等待执行":
                         self.report.record(row.name, "未执行", "前序任务无法读取画面，已停止")
                 self.logger.error("无法继续日常，已停止输入并取消结束动作")
-        except ConfirmationInterrupted:
+        except HomeTimeout:
             if not self.cancelled.is_set():
                 self.outcome = "failed"
-                reason = "确认中断，已停止输入。请核对游戏画面，运行时暂时不要操作键鼠"
+                reason = f"{name}返回主页超时，已停止后续任务"
                 if current is not None:
                     self.report.record(name, "未完成", getattr(current, "report_detail", "") or reason)
+                self.logger.error("%s，已取消结束后的自动操作", reason)
+        except ConfirmationInterrupted as exc:
+            if not self.cancelled.is_set():
+                self.outcome = "failed"
+                if isinstance(exc, DeliveryUncertain):
+                    reason = "操作后未能确认窗口或鼠标状态，请核对游戏，勿重复提交"
+                elif isinstance(exc, InputBusy):
+                    reason = "等待键鼠空闲超时，已停止。请在画面稳定后松开键鼠再试"
+                elif isinstance(exc, WindowNotMovable):
+                    reason = "保持光标需要可移动的游戏窗口或无边框窗口，请先取消最大化"
+                elif isinstance(exc, InputChanged):
+                    reason = "核对期间键鼠状态发生变化，已停止输入。请核对当前游戏画面"
+                else:
+                    reason = "无法确认画面或键鼠状态，已停止输入。请核对当前游戏画面"
+                if current is not None:
+                    detail = getattr(current, "report_detail", "")
+                    self.report.record(name, "未完成", detail or reason)
+                    if isinstance(current, (CollectSuppliesModule, EnterGameModule, UsePowerModule, ChasmModule)) and detail:
+                        self.logger.warning("%s：%s", name, detail)
                 self.logger.warning(reason)
         except Exception:
             if not self.cancelled.is_set():
@@ -209,8 +248,13 @@ class StartThread(QThread, BaseTask):
         finally:
             if self.cancelled.is_set():
                 self.outcome = "stopped"
-                if (isinstance(current, (CollectSuppliesModule, ShoppingModule, UsePowerModule, PersonModule))
-                        and current.report_detail):
+                if isinstance(current, EnterGameModule):
+                    # 登录循环在取帧前会暂设失败原因。用户停止时只记录已观察到的阶段。
+                    stage = getattr(current, "login_progress", "")
+                    if isinstance(stage, str) and stage.strip():
+                        self.report.record(name, "已停止", stage)
+                elif (isinstance(current, (CollectSuppliesModule, ShoppingModule, UsePowerModule, PersonModule, ChasmModule))
+                      and current.report_detail):
                     # 可能已经消耗资源，停止时仍保留已知的进度，避免盲目重试。
                     self.report.record(name, "已停止", current.report_detail)
                 reason = ""
@@ -877,6 +921,7 @@ class Home(QFrame, Ui_home, BaseInterface):
         self.start_thread = StartThread(tasks, report=self.pending_report)
         self.pending_report = self.start_thread.report
         self.start_thread.progress.connect(self.report_progress)
+        self.start_thread.login_progress.connect(self.show_login_progress)
         self.start_thread.finished.connect(self.finish_daily)
         for task in self.rows:
             if task.check.isChecked():
@@ -901,6 +946,11 @@ class Home(QFrame, Ui_home, BaseInterface):
         self.PushButton_start.set_running(running)
         if running:
             self.banner.set_state("准备连接游戏窗口")
+
+    def show_login_progress(self, message):
+        worker = self.start_thread
+        if worker is not None and self.sender() is worker and not worker.cancelled.is_set() and message:
+            self.banner.set_state(message)
 
     def report_progress(self, name, status):
         if self.start_thread is None:

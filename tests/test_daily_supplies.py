@@ -9,7 +9,15 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from app.common.confirmation import ConfirmationInterrupted, raw_text_required
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    DeliveryUncertain,
+    InputBusy,
+    InputChanged,
+    StaleInput,
+    raw_text_required,
+)
+from app.common.window_status import CaptureError, WindowStatus, quiet_blank_active
 from app.modules.collect_supplies import daily_pack
 from app.modules.get_reward import task_receipt
 
@@ -30,6 +38,9 @@ class Frames:
         self.pasted = []
         self.debug_targets = []
         self.verified = []
+        self.input_handler = SimpleNamespace(last_input=Mock(return_value=42),
+                                             navigation_context=Mock(return_value=None))
+        self.check_running = Mock()
 
     def take_screenshot(self):
         self.frame = self.frames[min(self.count, len(self.frames) - 1)]
@@ -95,6 +106,10 @@ class Frames:
     def press_key(self, key):
         self.actions.append(key)
 
+    def open_base_map(self, deadline):
+        self.press_key("esc")
+        return True
+
 
 class FrameTimer:
     def __init__(self, seconds):
@@ -146,6 +161,14 @@ class DailySuppliesTests(unittest.TestCase):
         sleep = patch("time.sleep")
         sleep.start()
         self.addCleanup(sleep.stop)
+        self.elapsed = 0
+
+        def advance(seconds):
+            self.elapsed += seconds
+
+        idle = patch("app.common.confirmation.time", SimpleNamespace(monotonic=lambda: self.elapsed, sleep=advance))
+        idle.start()
+        self.addCleanup(idle.stop)
         clock = patch.object(task_receipt, "time", SimpleNamespace(monotonic=Mock(side_effect=range(1, 201))))
         clock.start()
         self.addCleanup(clock.stop)
@@ -242,6 +265,164 @@ class DailySuppliesTests(unittest.TestCase):
         self.assertTrue(self.module(auto, self.log).station_power())
         self.assertFalse(auto.actions)
 
+    def test_transient_loss_of_home_after_friends_never_repeats_a_gift_or_stops_a_valid_queue(self):
+        page = (("好友", 77, 31), ("我的好友", 121, 138), ("一键收赠", 1791, 1031))
+        for cls in (self.module, self.free):
+            with self.subTest(mode=cls.__name__):
+                initial = (self.HOME,) if cls is self.free else ()
+                auto = Frames(*initial, self.HOME, page, page, page, (), (("供应站", 188, 573),),
+                              self.DIRECT, self.CARD)
+                module = cls(auto, self.log)
+                self.assertTrue(module.run(), module.report_detail)
+                self.assertFalse(module.halt_queue)
+                self.assertEqual(auto.verified, [(330, 486), "一键收赠", "供应站"])
+                self.assertIn("已点好友收赠", module.report_detail)
+                self.assertIn("未确认免费领取", module.report_detail)
+                self.assertNotIn("到账", module.report_detail)
+                self.assertNotIn("esc", auto.actions)
+
+    def test_home_entry_rereads_are_bounded_and_never_recover_by_input(self):
+        for entry in ("station_power", "friends_power", "receive_mail"):
+            for tail in (None, ("活动", "供应站")):
+                with self.subTest(entry=entry, tail=tail):
+                    auto = Frames((), tail)
+                    module = self.module(auto, self.log)
+                    self.assertFalse(getattr(module, entry)())
+                    self.assertEqual(auto.actions, [])
+                    self.assertEqual(auto.count, 2 if tail is None else 6)
+                    self.assertTrue(module.halt_queue)
+                    self.assertIn("截图失败" if tail is None else "未确认主页", module.report_detail)
+        auto = Frames((), self.DIRECT)
+        auto.take_screenshot = Mock(side_effect=[True, CaptureError(WindowStatus.BLANK)])
+        auto.is_home = Mock(return_value=False)
+        with self.assertRaises(CaptureError):
+            self.module(auto, self.log).station_power()
+        self.assertEqual(auto.actions, [])
+
+    def test_station_waits_for_initial_idle_but_does_not_ignore_later_input_or_stale_frames(self):
+        auto = Frames(self.DIRECT, self.CARD)
+        auto.input_handler.last_input.side_effect = lambda: 40 if self.elapsed < .3 else 42
+        self.assertTrue(self.module(auto, self.log).station_power())
+        self.assertGreaterEqual(self.elapsed, .8)
+        self.assertEqual(auto.verified, ["供应站"])
+        for changed in (None, 43):
+            for first in ((), (*self.HOME, ("供应", 188, 573))):
+                with self.subTest(changed=changed, first=first):
+                    auto = Frames(first, self.DIRECT)
+
+                    def capture(auto=auto, changed=changed):
+                        if auto.count:
+                            auto._input_at_capture = changed
+                        return Frames.take_screenshot(auto)
+
+                    auto.take_screenshot = capture
+                    with self.assertRaises(ConfirmationInterrupted if changed is None else InputChanged):
+                        self.module(auto, self.log).station_power()
+                    self.assertEqual(auto.actions, [])
+        self.assertFalse(raw_text_required.get())
+
+    def test_busy_unavailable_and_cancelled_input_stop_before_first_entry_frame(self):
+        for mode, error in (("busy", InputBusy), ("unavailable", ConfirmationInterrupted), ("stop", RuntimeError)):
+            with self.subTest(mode=mode):
+                auto = Frames(self.DIRECT)
+                start = self.elapsed
+                if mode == "busy":
+                    auto.input_handler.last_input.side_effect = lambda: self.elapsed
+                elif mode == "unavailable":
+                    auto.input_handler.last_input.return_value = None
+                else:
+                    auto.check_running.side_effect = RuntimeError("已停止")
+                with self.assertRaises(error):
+                    self.module(auto, self.log).station_power()
+                self.assertLessEqual(self.elapsed - start, 3.11)
+                self.assertEqual(auto.count, 0)
+                self.assertFalse(auto.actions)
+
+    def test_only_station_navigation_can_discard_a_time_change_before_the_click(self):
+        auto = Frames(self.DIRECT, (), self.DIRECT, self.CARD)
+        auto.input_handler.navigation_context.return_value = (10, (60, 20))
+        original = auto.click_element
+
+        def stale_at_first_frame(*args, **kwargs):
+            if auto.count == 1:
+                raise StaleInput()
+            return original(*args, **kwargs)
+
+        auto.click_element = stale_at_first_frame
+        self.assertTrue(self.module(auto, self.log).station_power())
+        self.assertEqual(auto.verified, ["供应站"])
+        self.assertEqual(auto.count, 4)
+        for changing in (False, True):
+            auto = Frames(self.DIRECT, self.DIRECT)
+            pointer = (10, (60, 20))
+            if changing:
+                auto.input_handler.navigation_context.side_effect = [pointer, pointer, None]
+            else:
+                auto.input_handler.navigation_context.return_value = pointer
+            auto.click_element = Mock(side_effect=StaleInput())
+            with self.assertRaises(StaleInput):
+                self.module(auto, self.log).station_power()
+            self.assertEqual(auto.click_element.call_count, 1 if changing else 2)
+            self.assertFalse(auto.actions)
+
+    def test_time_change_on_gift_itself_never_restarts_or_retries(self):
+        page = (("我的好友", 121, 138), ("好友", 77, 31), ("一键收赠", 1791, 1031))
+        auto = Frames(self.HOME, page, page)
+        auto.input_handler.navigation_context.return_value = (10, (60, 20))
+        auto.click_element = Mock(side_effect=StaleInput())
+        with self.assertRaises(StaleInput):
+            self.module(auto, self.log).friends_power()
+        auto.click_element.assert_called_once()
+        self.assertEqual(auto.actions, [(330, 486)])
+
+    def test_station_waits_for_motion_then_requires_fresh_lobby_even_after_three_seconds(self):
+        auto = Frames(self.DIRECT, ("活动", "供应站"), self.DIRECT, self.CARD)
+        auto.input_handler.navigation_context.return_value = (10, (60, 20))
+        original = auto.click_element
+
+        def attempt(*args, **kwargs):
+            if auto.count == 1:
+                auto.input_handler.navigation_context.return_value = (10, (130, 90))
+                auto.input_handler.last_input.side_effect = lambda: self.elapsed if self.elapsed < 3.6 else 42
+                raise StaleInput()
+            self.assertEqual(auto.count, 3)
+            return original(*args, **kwargs)
+
+        auto.click_element = attempt
+        clock = SimpleNamespace(monotonic=lambda: self.elapsed, sleep=lambda _: None)
+        with patch.dict(self.module._home_frames.__globals__, time=clock):
+            self.assertTrue(self.module(auto, self.log).station_power())
+        self.assertGreaterEqual(self.elapsed, 4.2)
+        self.assertEqual(auto.verified, ["供应站"])
+        self.assertEqual(auto.count, 4)
+
+    def test_station_sidebar_motion_rechecks_header_but_never_reopens_station_or_replays_claim(self):
+        auto = Frames(*self.STATION, ("活动", "供应站"), self.STATION[1],
+                      ("补给", "每日物资配给箱", "免费领取"))
+        auto.input_handler.navigation_context.return_value = (10, (60, 20))
+        original = auto.click_element
+
+        def attempt(target, *args, **kwargs):
+            if auto.count in (2, 5):
+                auto.input_handler.navigation_context.return_value = (10, (130, auto.count))
+                raise StaleInput()
+            self.assertIn(auto.count, (1, 4))
+            return original(target, *args, **kwargs)
+
+        auto.click_element = attempt
+        with self.assertRaises(StaleInput):
+            self.module(auto, self.log).station_power()
+        self.assertEqual(auto.verified, [(47, 448), "供应站"])
+        self.assertEqual(auto.count, 5)
+
+    def test_station_sidebar_lost_focus_does_not_attempt_entry(self):
+        auto = Frames(*self.STATION, self.CARD)
+        auto.input_handler.navigation_context.side_effect = [(10, (60, 20)), (10, (60, 20)), None]
+        with self.assertRaises(InputChanged):
+            self.module(auto, self.log).station_power()
+        self.assertEqual(auto.actions, [(47, 448)])
+        self.assertEqual(auto.count, 2)
+
     def test_station_missing_already_claimed_paid_or_ambiguous_is_a_safe_skip(self):
         for labels in (
             (), ("每日物资配给箱", "已领取"), ("每日", "免费领取"), ("活动物资配给箱", "免费领取"),
@@ -318,6 +499,85 @@ class DailySuppliesTests(unittest.TestCase):
                 auto = Frames(self.HOME, bad)
                 self.assertFalse(self.module(auto, self.log).friends_power())
                 self.assertEqual(auto.actions, [(330, 486)])
+
+    def test_friend_button_allows_spaces_and_aligned_halves_but_not_partial_actions(self):
+        page = (("好友", 77, 31), ("我的好友", 121, 138))
+        left, right = ("一键", 1761, 1031), ("收赠", 1821, 1031)
+        for labels, action in (((("一键 收赠", 1791, 1031),), "一键 收赠"), ((right, left), (1791, 1031))):
+            with self.subTest(labels=labels):
+                auto = Frames(self.HOME, *([page] * 4), (*page, *labels), ("感知",))
+                self.assertTrue(self.module(auto, self.log).friends_power())
+                self.assertEqual(auto.verified, [(330, 486), action])
+        for labels in ((left,), (right,), (left, ("收赠", 1821, 1054)), (("收赠", 1740, 1031), left),
+                       (left, ("收赠", 1850, 1031)), (left, right, ("购买", 1790, 1052))):
+            with self.subTest(labels=labels):
+                auto = Frames(self.HOME, (*page, *labels))
+                self.assertFalse(self.module(auto, self.log).friends_power())
+                self.assertEqual(auto.actions, [(330, 486)])
+
+    def test_explicit_friend_status_must_be_stable_and_never_implies_credit(self):
+        page = (("好友", 77, 31), ("我的好友", 121, 138))
+        done = (*page, ("今日已收赠", 1791, 1031))
+        auto = Frames(self.HOME, done, done, self.DIRECT, self.CARD)
+        task = self.module(auto, self.log)
+        self.assertTrue(task.run())
+        self.assertEqual(auto.verified, [(330, 486), "供应站"])
+        self.assertIn("显示已收赠", task.report_detail)
+        self.assertNotIn("到账", task.report_detail)
+        for stuck in (page, (*done, ("购买", 1791, 1010)), (*page, ("已赠送", 1791, 1031))):
+            auto = Frames(self.HOME, done, stuck)
+            task = self.module(auto, self.log)
+            self.assertFalse(task.friends_power())
+            self.assertIn("未确认", task.friend_note)
+            self.assertEqual(auto.actions, [(330, 486)])
+
+    FRIEND_LIST = (("我的好友", 121, 138), ("好友申请", 122, 250), ("黑名单", 106, 475),
+                   ("我的好友", 59, 1031), ("16/100", 177, 1032))
+
+    def test_loaded_friend_list_without_action_returns_skip_and_checks_station(self):
+        for cls in (self.module, self.free):
+            with self.subTest(cls=cls.__name__):
+                before = [self.HOME] * (2 if cls is self.free else 1)
+                auto = Frames(*before, (), (), *([self.FRIEND_LIST] * 6), self.DIRECT, self.CARD)
+                task = cls(auto, self.log)
+                self.assertIsNone(task.run(), task.report_detail)
+                self.assertEqual(auto.verified, [(330, 486), "供应站"])
+                self.assertIn("未显示收赠按钮，已跳过", task.report_detail)
+                self.assertIn("本轮未提交物资领取", task.report_detail)
+                for sensitive in ("已收赠", "到账", "16/100"):
+                    self.assertNotIn(sensitive, task.report_detail)
+
+    def test_empty_friends_bar_does_not_allow_skipping_incomplete_or_ambiguous_ui(self):
+        page = self.FRIEND_LIST
+        for bad in (page[:-1], page[1:], (*page, ("其他", 1410, 1030)), (*page, ("收赠", 1788, 1031)),
+                    (*page[:-1], ("16/100", 350, 1030)), (*page[:-1], ("错误", 177, 1030))):
+            with self.subTest(bad=bad):
+                auto = Frames(self.HOME, *([page] * 4), bad, page)
+                self.assertIs(self.module(auto, self.log).friends_power(), False)
+                self.assertEqual(auto.actions, [(330, 486)])
+
+    def test_background_only_frame_resets_recognition_before_skipping_friends(self):
+        page = self.FRIEND_LIST
+        auto = Frames(self.HOME, page, page, page, page, (), *([page] * 6))
+        task = self.module(auto, self.log)
+        self.assertIsNone(task.friends_power(), task.friend_note)
+        self.assertEqual(auto.count, 12)
+        self.assertIn("未显示收赠按钮", task.friend_note)
+        self.assertEqual(auto.actions, [(330, 486)])
+
+    def test_delayed_friend_button_after_five_empty_frames_still_clicks_once(self):
+        page = self.FRIEND_LIST
+        auto = Frames(self.HOME, *([page] * 5), (*page, ("一键收赠", 1791, 1031)), ("感知",))
+        self.assertTrue(self.module(auto, self.log).friends_power())
+        self.assertEqual(auto.verified, [(330, 486), "一键收赠"])
+
+    def test_skipped_friends_do_not_hide_a_submitted_free_claim(self):
+        free = (*self.CARD[:-1], ("免费领取", 360, 719))
+        auto = Frames(self.HOME, *([self.FRIEND_LIST] * 6), self.DIRECT, free, ("获得道具",))
+        task = self.module(auto, self.log)
+        self.assertIs(task.run(), True, task.report_detail)
+        self.assertIn("免费领取", auto.verified)
+        self.assertNotIn("未提交", task.report_detail)
 
     def test_interrupted_gift_never_returns_home_or_moves_to_station(self):
         page = (("好友", 77, 31), ("我的好友", 121, 138), ("一键收赠", 1791, 1031))
@@ -397,6 +657,45 @@ class DailySuppliesTests(unittest.TestCase):
             auto = Frames(self.HOME, pair, page)
             self.assertFalse(self.module(auto, self.log).receive_mail())
             self.assertEqual(auto.actions, [(115, 468)])
+
+    def test_perspective_mail_title_needs_both_complete_buttons_in_place(self):
+        heading, left, batch = ("由件", 78, 32), ("删除已读", 145, 1005), ("批量领取", 396, 1006)
+        good = (heading, left, batch)
+        auto = Frames(self.HOME, good, good, self.POPUP, self.POPUP, good)
+        self.assertTrue(self.module(auto, self.log).receive_mail())
+        self.assertEqual(auto.actions, [(115, 468), "批量领取", task_receipt.CLOSE_TEXT])
+        for page in ((heading, batch), (heading, left), (("由件", 190, 32), left, batch),
+                     (("任务", 78, 32), left, batch), (heading, left, ("一键领取", 396, 1006)),
+                     (heading, left, ("批量领取", 483, 1006)), (*good, ("付费", 365, 1006))):
+            with self.subTest(page=page):
+                auto = Frames(self.HOME, good, page)
+                self.assertFalse(self.module(auto, self.log).receive_mail())
+                self.assertEqual(auto.actions, [(115, 468)])
+
+    def test_read_pc_mail_only_skips_when_envelope_and_controls_agree_twice(self):
+        header = (("由件", 78, 32), ("删除已读", 145, 1005), ("批量领取", 396, 1006))
+        icon = ((90, 448), (135, 481))
+        for marker, action in ((None, "删除"), ((5, 5, 240), "删除"), ((15, 200, 240), "删除"), (None, "领取")):
+            with self.subTest(marker=marker, action=action):
+                page = (*header, (action, 1778, 1008))
+                auto = Frames(self.HOME, page, page, self.POPUP, self.POPUP, page)
+                auto.first_screenshot = np.zeros_like(Frames.first_screenshot)
+                if marker:
+                    auto.first_screenshot[424:433, 137:145] = marker
+                original = auto.find_element
+
+                def find(target, kind, original=original, **kwargs):
+                    if kind == "image" and target.endswith("mail.png"):
+                        return icon
+                    return original(target, kind, **kwargs)
+
+                auto.find_element = find
+                self.assertTrue(self.module(auto, self.log).receive_mail())
+                if not marker and action == "删除":
+                    self.assertEqual(auto.actions, [icon])
+                    self.assertEqual(auto.count, 3)
+                else:
+                    self.assertEqual(auto.actions, [icon, "批量领取", task_receipt.CLOSE_TEXT])
 
     def test_input_lost_or_changed_between_checks_aborts_before_submit(self):
         self.config.CheckBox_station_zero.value = True
@@ -512,6 +811,56 @@ class DailySuppliesTests(unittest.TestCase):
         self.assertIn("见到道具提示", module.station_note)
         self.assertFalse(raw_text_required.get())
 
+    def test_pc_countdown_keeps_zero_card_closed(self):
+        self.config.CheckBox_station_zero.value = True
+        auto = Frames(self.DIRECT, (*self.CARD, ("06:05:49", 334, 469)))
+        task = self.module(auto, self.log)
+        self.assertTrue(task.station_power())
+        self.assertIn("刷新倒计时", task.station_note)
+        self.assertEqual(auto.actions, ["供应站"])
+        for other in (("06:05:49", 495, 469), ("06:65:49", 334, 469), ("06:05", 334, 469)):
+            auto.frame = (other,)
+            self.assertFalse(daily_pack.cooling_down(auto))
+
+    @staticmethod
+    def _pc_price_frame(labels, left, top, width, height, price_rows):
+        auto = Frames(labels)
+        auto.take_screenshot()
+        auto.first_screenshot = np.zeros_like(Frames.first_screenshot)
+        ring = auto.first_screenshot[top:top+height, left:left+width]
+        ring[:] = 255
+        ring[2:-2, 2:-2] = 0
+        readings = iter(price_rows)
+
+        def read(*, image, is_log):
+            auto.ocr_result = [[text, confidence, [[x-7, y-7], [x+7, y+7]]]
+                               for text, confidence, x, y in next(readings)]
+
+        auto.perform_ocr = read
+        return auto
+
+    def test_pc_zero_card_requires_one_digit_and_two_unaltered_ocr_results(self):
+        for digit, confidence, extra in (("0", 1, False), ("O", 1, False), ("0", .85, False),
+                                         ("0", 1, True), ("9", 1, False)):
+            auto = self._pc_price_frame(((daily_pack.PACK, 366, 654),), 383, 701, 25, 23,
+                                        [[("0", 1, 344, 77)], [(digit, confidence, 326, 102)]])
+            if extra:
+                auto.first_screenshot[705:720, 422:425] = 255
+            self.assertEqual(daily_pack.zero_card(auto, []), digit == "0" and confidence == 1 and not extra)
+
+    def test_pc_zero_offer_rejects_changed_price_limits_and_unknown_digits(self):
+        for digit, limit, extra in (("0", "1/1", False), ("O", "1/1", False), ("0", "0/1", False),
+                                    ("0", "1/1", True), ("1", "1/1", False)):
+            labels = ((daily_pack.PACK, 1282, 378), ("立即获得", 1239, 446),
+                      ("今日限购：" + limit, 681, 764), ("购买", 1342, 772))
+            auto = self._pc_price_frame(labels, 1226, 766, 19, 17, [
+                [("0", 1, 66, 61)], [(digit, 1, 77, 88), ("购买", 1, 184, 85)]])
+            if extra:
+                auto.first_screenshot[770:778, 1261:1264] = 255
+            offer, reason = daily_pack.read_offer(auto)
+            self.assertEqual(offer is not None, digit == "0" and limit == "1/1" and not extra, reason)
+            self.assertFalse(auto.actions)
+
     def test_zero_pack_rejects_conflicting_cards_before_opening_details(self):
         self.config.CheckBox_station_zero.value = True
         for card in (self.CARD[:-1], (*self.CARD, ("付费", 382, 750)), (*self.CARD, ("60", 176, 717)),
@@ -588,9 +937,97 @@ class DailySuppliesTests(unittest.TestCase):
         auto = Frames(self.HOME, ("好友", "一键收赠"), ("感知",))
         self.assertTrue(self.module(auto, self.log).friends_power())
         self.assertEqual(auto.actions, [(330, 486), "一键收赠"])
-        auto = Frames(("主页", "战斗"), ("特别派遣",), ("新星开拓",), ("开拓目标",), ("开拓任务", "一键领取"))
+        auto = Frames(("主页", "战斗"), ("特别派遣",), ("新星开拓",), ("开拓目标",), ("开拓任务", "一键领取"),
+                      self.POPUP, self.POPUP, ("开拓任务",))
         self.assertTrue(self.module(auto, self.log).receive_fish_bait())
-        self.assertEqual(auto.actions, ["战斗", "特别派遣", "新星开拓", "开拓目标", "一键领取"])
+        self.assertEqual(auto.actions, ["战斗", "特别派遣", "新星开拓", "开拓目标", "一键领取", task_receipt.CLOSE_TEXT])
+
+    def test_fishing_no_duplicate_or_generic_back_when_receipt_unconfirmed(self):
+        claim = ("开拓任务", "一键领取")
+        for suffix in ((claim,), (self.POPUP,), (self.POPUP, self.POPUP, claim),
+                       (self.POPUP, self.POPUP, ("其他",)), (None,)):
+            with self.subTest(suffix=suffix):
+                auto = Frames(("主页", "战斗"), claim, *suffix)
+                task = self.module(auto, self.log)
+                self.assertFalse(task.receive_fish_bait())
+                self.assertTrue(task.halt_queue)
+                self.assertEqual(auto.actions.count("一键领取"), 1)
+                self.assertLessEqual(auto.actions.count(task_receipt.CLOSE_TEXT), 1)
+        for overlay in (("键领取",), self.POPUP):
+            auto = Frames(("主页", "战斗"), ("开拓任务", *overlay))
+            self.assertFalse(self.module(auto, self.log).receive_fish_bait())
+            self.assertEqual(auto.actions, ["战斗"])
+        auto = Frames(("主页", "战斗"), ("开拓任务",))
+        self.assertTrue(self.module(auto, self.log).receive_fish_bait())
+        self.assertEqual(auto.actions, ["战斗"])
+
+    def test_pc_piece_capacity_and_named_receipt_are_distinct(self):
+        base = ("主页", "基地")
+        buttons = (("信源断片", 182, 312), ("一键收取", 1437, 761), ("取消", 502, 764))
+        full = (*buttons, ("当前持有200/200", 303, 421))
+        auto = Frames(base, full, ("退出",), self.HOME)
+        self.assertTrue(self.module(auto, self.log).receive_dormitory())
+        self.assertEqual(auto.actions, ["基地", "取消", "退出"])
+        room = (*buttons, ("当前持有199/200", 303, 421))
+        receipt = (("获得信源断片", 943, 265), ("谢谢芙提雅", 960, 831))
+        auto = Frames(base, room, receipt[1:], receipt, ("退出",), self.HOME)
+        self.assertTrue(self.module(auto, self.log).receive_dormitory())
+        self.assertEqual(auto.actions, ["基地", "一键收取", "谢谢芙提雅", "退出"])
+        self.assertEqual(auto.count, 6)
+
+    def test_pc_base_waits_for_loading_without_repeating_actions(self):
+        room = (("Enter", 58, 1057),)
+        page = (("退出", 1651, 44), ("剩余", 1589, 1047))
+        full = (("信源断片", 182, 312), ("一键收取", 1437, 761), ("取消", 502, 764),
+                ("当前持有200/200", 303, 421))
+        auto = Frames(("主页", "基地"), room, room, page, full, page, page, self.HOME)
+        self.assertTrue(self.module(auto, self.log).receive_dormitory())
+        self.assertEqual(auto.actions, ["基地", "esc", "剩余", "取消", "退出"])
+        self.assertGreaterEqual(auto.check_running.call_count, 45)
+
+    def test_base_can_only_wait_for_blank_frames_during_known_transitions(self):
+        auto = Frames(("主页", "基地"), (), ("一键收取",), ("已经达到上限",), ("退出",), self.HOME)
+        capture = auto.take_screenshot
+        quiet = []
+
+        def loading():
+            quiet.append(quiet_blank_active.get())
+            if len(quiet) in (3, 4, 8):
+                raise CaptureError(WindowStatus.BLANK)
+            return capture()
+
+        auto.take_screenshot = loading
+        self.assertTrue(self.module(auto, self.log).receive_dormitory())
+        self.assertEqual(auto.actions, ["基地", "一键收取", "退出"])
+        self.assertEqual(quiet, [False, True, True, True, True, False, False, True, True])
+        self.assertFalse(quiet_blank_active.get())
+
+    def test_base_loading_errors_and_timeout_stop_without_more_input(self):
+        home = ("主页", "基地")
+        for status in (WindowStatus.DENIED, WindowStatus.MINIMIZED, WindowStatus.MISSING,
+                       WindowStatus.RESIZED, WindowStatus.FAILED, WindowStatus.BLANK):
+            with self.subTest(status=status):
+                auto = Frames(home)
+                capture = auto.take_screenshot
+
+                def failing(status=status, capture=capture, auto=auto):
+                    if not auto.count:
+                        return capture()
+                    raise CaptureError(status)
+
+                auto.take_screenshot = Mock(side_effect=failing)
+                with self.assertRaises(CaptureError) as ctx:
+                    self.module(auto, self.log).receive_dormitory()
+                self.assertIs(ctx.exception.status, status)
+                self.assertEqual(auto.actions, ["基地"])
+                self.assertEqual(auto.take_screenshot.call_count, 30 if status is WindowStatus.BLANK else 2)
+                self.assertFalse(quiet_blank_active.get())
+        auto = Frames(home)
+        auto.take_screenshot = Mock(side_effect=CaptureError(WindowStatus.BLANK))
+        with self.assertRaises(CaptureError):
+            self.module(auto, self.log).receive_dormitory()
+        auto.take_screenshot.assert_called_once()
+        self.assertFalse(auto.actions)
 
     def test_dormitory_full_or_collected_and_exit_uses_new_frames(self):
         for message in ("谢谢", "已经达到上限"):
@@ -600,6 +1037,29 @@ class DailySuppliesTests(unittest.TestCase):
                 self.assertEqual(auto.actions.count("一键收取"), 1)
                 self.assertEqual(auto.actions.count("退出"), 1)
                 self.assertEqual(auto.count, 6)
+
+    def test_dormitory_rechecks_menu_only_before_press(self):
+        home = ("主页", "基地")
+        auto = Frames(home, self.HOME, home, ("一键收取",), ("已经达到上限",), ("退出",), self.HOME)
+        auto.input_handler.navigation_context.return_value = (222, (0, 0))
+        click = auto.click_element
+
+        def moved(*args, **kwargs):
+            if auto.count == 1:
+                auto.input_handler.navigation_context.return_value = (222, (80, 50))
+                raise StaleInput()
+            return click(*args, **kwargs)
+
+        auto.click_element = moved
+        self.assertTrue(self.module(auto, self.log).receive_dormitory())
+        self.assertEqual(auto.actions, ["基地", "一键收取", "退出"])
+        self.assertEqual(auto.count, 7)
+        auto = Frames(home)
+        auto.input_handler.navigation_context.return_value = (222, (0, 0))
+        auto.click_element = Mock(side_effect=DeliveryUncertain())
+        with self.assertRaises(DeliveryUncertain):
+            self.module(auto, self.log).receive_dormitory()
+        auto.click_element.assert_called_once()
 
     def test_stuck_dormitory_exit_and_repeated_navigation_are_bounded(self):
         auto = Frames(("主页", "基地"), ("一键收取",), ("已经达到上限",), ("退出",))

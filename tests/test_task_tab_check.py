@@ -157,7 +157,7 @@ class TaskTabCheckTests(unittest.TestCase):
             now += amount
 
         clock = SimpleNamespace(monotonic=lambda: now, sleep=tick)
-        with patch.object(tab_check, "time", clock):
+        with patch("app.common.confirmation.time", clock):
             auto.input_handler.last_input.side_effect = lambda: min(round(now * 10), 3)
             self.assertIsNone(tab_check.wait_for_quiet(auto))
             self.assertGreaterEqual(now, 1.3)

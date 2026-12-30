@@ -1,9 +1,27 @@
+import re
 import time
 
 from app.common.config import config
-from app.common.confirmation import ConfirmationInterrupted, raw_ocr, unique_button
+from app.common.confirmation import (
+    ConfirmationInterrupted,
+    DeliveryUncertain,
+    InputChanged,
+    NavigationCheck,
+    StaleInput,
+    raw_ocr,
+    unique_button,
+)
+from app.common.screen_labels import crop, screen_labels
 from app.modules.automation.timer import Timer
-from app.modules.shopping.limits import has_increment, read_limits, read_quote
+from app.modules.get_reward.task_receipt import CLOSE_AREA, CLOSE_TEXT, TaskReceipt
+from app.modules.shopping.limits import (
+    has_increment,
+    read_limits,
+    read_quote,
+    read_total_row,
+)
+from app.modules.shopping.silver_icon import silver_icons
+from app.modules.shopping.silver_order import increment_center, read_silver_order
 
 # 只保留可购买的子项，不把角色、武器分组标题作为商品。
 GOODS = {
@@ -44,6 +62,22 @@ GOODS = {
     },
 }
 PRODUCT_NAMES = frozenset(name for group in GOODS.values() for name in group.values())
+PC_GRID = (320, 200, 1710, 990)
+
+
+def _sold_card(auto, item):
+    """只依据同一张商品卡的品名、售罄章及零库存跳过，不能拿邻格的状态作判断。"""
+    rows = auto.read_text_from_crop(crop=crop(PC_GRID), is_log=False)
+    labels = screen_labels(auto, rows, PC_GRID)
+    names = [(x, y) for name, conf, x, y in labels if name == item and .9 <= conf <= 1]
+    if len(names) != 1:
+        return False
+    x, y = names[0]
+    status = [(name, conf) for name, conf, cx, cy in labels if abs(cx-x) <= 55 and abs(cy-y+91) <= 20]
+    quota = [(name, conf) for name, conf, cx, cy in labels if abs(cx-x-70) <= 45 and abs(cy-y+199) <= 18]
+    return (len(status) == 1 and status[0][0] == '售罄' and .9 <= status[0][1] <= 1
+            and len(quota) == 1 and re.fullmatch(r"限购[：:]0/[1-9]\d{0,3}", quota[0][0]) is not None
+            and .9 <= quota[0][1] <= 1)
 
 
 def has_selected_goods():
@@ -61,6 +95,7 @@ class ShoppingModule:
         self.auto = auto
         self.logger = logger
         self.report_detail = ''
+        self.halt_queue = False
         # 交易页可能含余额及账户信息，不在调试日志中输出原始 OCR。
         self.is_log = False
         self.scroll_fallback_points = [
@@ -80,11 +115,46 @@ class ShoppingModule:
     QUANTITY_ROW = (ITEMS[0], MAXIMUM[1], MAXIMUM[0], MAXIMUM[3])
     PURCHASE = (1740 / 1920, 993 / 1080, 1828 / 1920, 1038 / 1080)
     RECEIPT = (824 / 1920, 0, 1089 / 1920, 129 / 1080)
+    PC_DETAIL = (1260, 42, 1920, 1080)
+    PC_TOTAL = (1280, 904, 1915, 976)
+
+    def _check_sidebar(self, item, lines, expected_unit):
+        """侧栏覆盖在列表上。不得借用背景品名、数量、余额或报价。"""
+        rows = self.auto.read_text_from_crop(crop=crop(self.PC_TOTAL), is_log=False)
+
+        def text(lines):
+            return "".join("".join(row[0].split()) for row in lines or ()
+                           if isinstance(row, (list, tuple)) and row and isinstance(row[0], str))
+
+        # 先读原文判断是否有侧栏。坏框不能使已经看见的总额标志消失。
+        price = text(rows)
+        wide = text(lines)
+        if "总额" not in price and "总额" not in wide and not ("限购" in wide and "最大" in wide):
+            return None, ""
+        if "通用银" not in price:
+            return None, "详情的总额行未读到“通用银”，未提交"
+        labels = screen_labels(self.auto, rows, self.PC_TOTAL)
+        amount = read_total_row(rows) if labels else None
+        if not amount or not all(1440 <= x <= 1840 and abs(y - 938) <= 16 for _, _, x, y in labels):
+            return None, "详情总额行不明确，未提交"
+        body = self.auto.read_text_from_crop(crop=crop(self.PC_DETAIL), is_log=False)
+        panel = screen_labels(self.auto, body, self.PC_DETAIL)
+        if not any(name == item and abs(x - 1605) <= 135 and 60 <= y <= 135 for name, _, x, y in panel):
+            return None, "未确认右侧详情的商品标题，未提交"
+        if not any(name.startswith(("购买数量", "数量")) and 810 <= y <= 887 for name, _, _, y in panel):
+            return None, "未确认右侧详情的购买数量，未提交"
+        if not any(name.startswith("总额") and abs(y - 938) <= 16 for name, _, _, y in panel):
+            return None, "未确认右侧详情的总额，未提交"
+        quote, reason = read_quote(body, item, PRODUCT_NAMES, expected_unit)
+        if reason or quote.total != amount:
+            return None, "右侧详情与总额行不一致，未提交"
+        return quote, ""
 
     @raw_ocr()
     def run(self):
         data = config.toDict()
         self.spent = self.pending = self.purchased = 0
+        self.halt_queue = False
         self.notes = []
         self.limits, self.report_detail = read_limits(data.get('daily_shop_limits'))
         items = self.collect_item(data)
@@ -157,25 +227,60 @@ class ShoppingModule:
 
     def open_store(self):
         timeout = Timer(10).start()
+        deadline = time.monotonic() + 10
+        navigation = NavigationCheck(self.auto)
         opened = False
         while not timeout.reached():
             if self.auto.take_screenshot() is None:
                 return self._fail('打开商店时截图失败')
-            if self.auto.click_element('常规物资', 'text', crop=self.STORE_TAB, include=False, is_log=self.is_log):
-                time.sleep(0.5)
-                return True
-            if not opened:
-                opened = self.auto.click_element('商店', 'text', crop=self.STORE_ENTRY, include=False, is_log=self.is_log)
+            try:
+                navigation.check_frame()
+                if self.auto.click_element('常规物资', 'text', crop=self.STORE_TAB, include=False, is_log=False,
+                                           action='verified_click', deadline=deadline):
+                    time.sleep(0.5)
+                    return True
+                if not opened:
+                    opened = self.auto.click_element('商店', 'text', crop=self.STORE_ENTRY, include=False, is_log=False,
+                                                     action='verified_click', deadline=deadline)
+                    if opened:
+                        navigation.sent()
+            except StaleInput:
+                if not navigation.discard_stale():
+                    raise
+                self.logger.info("商店入口输入时间变化，已丢弃旧画面，重新识别")
             time.sleep(0.2)
         return self._fail('打开商店超时')
+
+    def _adjust_quantity(self, icons, lines, deadline):
+        """仅返回已发送的操作名。加号未识别时保留当前件数。"""
+        if self.limits.maximum:
+            sent = self.auto.click_element('最大', 'text', crop=self.MAXIMUM, include=False, is_log=False,
+                                           action='verified_click', deadline=deadline)
+            return 'maximum' if sent else False
+        if icons:
+            plus = increment_center(self.auto.first_screenshot)
+            if not plus:
+                return None
+            sent = self.auto.click_element_with_pos(plus, action='verified_click', deadline=deadline)
+        else:
+            if not has_increment(lines) or not self.auto.find_element(
+                    '+', 'text', crop=self.QUANTITY_ROW, include=False, is_log=False):
+                return None
+            sent = self.auto.click_element('+', 'text', crop=self.QUANTITY_ROW, include=False,
+                                           is_log=False, action='verified_click', deadline=deadline)
+        return 'increase' if sent else False
 
     def buy(self, item):
         """每件商品独立计时。每帧只执行一步，提交后不重复点击购买。"""
         timeout = Timer(30).start()
+        deadline = time.monotonic() + 30
         stage = 'select'
-        scrolls = 0
+        scrolls = missing_tab = 0
+        navigation = NavigationCheck(self.auto)
         remaining = self.limits.remaining(self.spent)
-        previous = candidate = None
+        previous = candidate = candidate_stamp = None
+        layout = None
+        popup = TaskReceipt()
         while not timeout.reached():
             if self.auto.take_screenshot() is None:
                 return self._fail(f'购买{item}时截图失败')
@@ -187,12 +292,35 @@ class ShoppingModule:
             receipt = self.auto.find_element('获得道具', 'text', crop=self.RECEIPT,
                                              include=False, is_log=self.is_log)
             if stage == 'result':
+                # 提交后即使光标移动，也不能丢弃这笔待确认订单后再买一遍。
+                navigation.check_frame()
+                if layout == 'icons':
+                    # PC 道具动画期间 Esc 可能返回大厅或被忽略。只关闭本次完整回执，
+                    # 再看到商店列表才能记账和检查下一件商品。
+                    if popup.sent:
+                        if (not receipt and not purchase_visible
+                                and not self.auto.find_element(CLOSE_TEXT, 'text', crop=crop(CLOSE_AREA), is_log=False)
+                                and self.auto.find_element('常规物资', 'text', include=False, crop=self.STORE_TAB,
+                                                           is_log=False)):
+                            self._record_order(candidate)
+                            return True
+                    elif not purchase_visible:
+                        if receipt and not unique_button(self.auto.read_text_from_crop(
+                                crop=self.RECEIPT, is_log=False), '获得道具'):
+                            return self._fail('购买回执不明确，已停止购买')
+                        popup.update(self.auto, deadline)
+                        if popup.sent:
+                            navigation.sent()
+                    time.sleep(.25)
+                    continue
                 if receipt and not purchase_visible:
-                    self.spent += self.pending
-                    self.pending = 0
-                    self.purchased += candidate.quantity
-                    self._report('关闭回执时中断')
-                    self.auto.press_key('esc')
+                    title = self.auto.read_text_from_crop(crop=self.RECEIPT, is_log=False)
+                    if not unique_button(title, '获得道具'):
+                        return self._fail('购买回执不明确，已停止购买')
+                    navigation.check_frame()
+                    if not self.auto.verified_escape(deadline):
+                        return self._fail('购买回执关闭未确认，已停止购买')
+                    self._record_order(candidate)
                     time.sleep(0.3)
                     return True
                 time.sleep(0.2)
@@ -200,27 +328,44 @@ class ShoppingModule:
             if receipt:
                 return self._fail('出现非本次购买的回执，已停止购买')
             # 原界面动画可能将“售罄”分成两个识别框。
-            if self.auto.find_element(['售', '罄'], 'text', crop=self.SOLD_OUT, is_log=self.is_log):
+            if stage != 'select' and self.auto.find_element(['售', '罄'], 'text', crop=self.SOLD_OUT, is_log=self.is_log):
                 if stage == 'detail':
                     return self._skip(f'{item}已售罄，跳过')
-                if stage != 'select':
-                    return self._fail(f'{item}核对时出现售罄提示，已停止购买')
-                time.sleep(0.2)
-                continue
+                return self._fail(f'{item}核对时出现售罄提示，已停止购买')
 
             if stage == 'select':
-                if purchase_visible or not self.auto.find_element('常规物资', 'text', crop=self.STORE_TAB,
-                                                                  include=False, is_log=self.is_log):
+                if purchase_visible:
                     return self._fail('未确认常规物资列表，已停止购买')
-                if self.auto.click_element(item, 'text', crop=self.ITEMS, include=False, is_log=self.is_log):
-                    stage = 'detail'
-                    time.sleep(0.3)
-                    continue
-                if scrolls == 3:
-                    return self._skip(f'商店未找到{item}，跳过')
-                if not self.scroll_once():
-                    return self._fail('商店滚动失败，已停止购买')
-                scrolls += 1
+                try:
+                    navigation.check_frame()
+                    if not self.auto.find_element('常规物资', 'text', crop=self.STORE_TAB, include=False, is_log=False):
+                        missing_tab += 1
+                        if missing_tab >= 5:
+                            return self._fail('未确认常规物资列表，已停止购买')
+                        time.sleep(.3)
+                        continue
+                    missing_tab = 0
+                    if _sold_card(self.auto, item):
+                        return self._skip(f'{item}限购剩余为零，已售罄')
+                    if self.auto.find_element(['售', '罄'], 'text', crop=self.SOLD_OUT, is_log=False):
+                        time.sleep(.2)
+                        continue
+                    if self.auto.click_element(item, 'text', crop=self.ITEMS, include=False, is_log=False,
+                                               action='verified_click', deadline=deadline):
+                        navigation.sent()
+                        stage = 'detail'
+                        time.sleep(0.3)
+                        continue
+                    if scrolls == 3:
+                        return self._skip(f'商店未找到{item}，跳过')
+                    if not self.scroll_once(deadline):
+                        return self._fail('商店滚动失败，已停止购买')
+                    navigation.sent()
+                    scrolls += 1
+                except StaleInput:
+                    if not navigation.discard_stale():
+                        raise
+                    self.logger.info("常规物资列表已丢弃过时画面，重新识别")
                 time.sleep(0.2)
                 continue
 
@@ -233,12 +378,47 @@ class ShoppingModule:
                 time.sleep(0.2)
                 continue
 
-            lines = self.auto.read_text_from_crop(crop=self.ITEMS, is_log=False)
+            # 仅在未提交、仍是同一前台且确有位移时重新取帧。旧报价仅用于阻止改价。
+            try:
+                navigation.check_frame()
+            except StaleInput:
+                if not navigation.discard_stale(motion_only=True):
+                    self._report('核价期间键鼠状态变化，本件未提交')
+                    raise
+                candidate_stamp = None
+                continue
+            stamp = self.auto._input_at_capture
             baseline = candidate or previous
-            quote, reason = read_quote(lines, item, PRODUCT_NAMES, baseline.unit if baseline else None)
-            if reason:
-                return self._fail(f'{item}{reason}，已停止购买')
-            if candidate and quote != candidate:
+            unit = baseline.unit if baseline else None
+            frame = getattr(self.auto, 'first_screenshot', None)
+            lines = None
+            icons = silver_icons(frame)
+            if layout is not None and (layout == 'icons') != icons:
+                return self._fail(f'{item}核价时详情布局发生变化，已停止购买')
+            if icons:
+                layout = 'icons'
+                quote, reason = read_silver_order(self.auto, item, PRODUCT_NAMES, unit)
+                if reason:
+                    return self._fail(f'{item}{reason}，已停止购买')
+                if baseline is None and quote.quantity != 1:
+                    return self._fail(f'{item}初始数量不是一件，已停止购买')
+                if baseline and (quote.available != baseline.available or quote.limit != baseline.limit):
+                    return self._fail(f'{item}限购数量变化，已停止购买')
+            else:
+                lines = self.auto.read_text_from_crop(crop=self.ITEMS, is_log=False)
+                panel, reason = self._check_sidebar(item, lines, unit)
+                if reason:
+                    return self._fail(f'{item}{reason}，已停止购买')
+                current_layout = 'sidebar' if panel is not None else 'dialog'
+                if layout is not None and layout != current_layout:
+                    return self._fail(f'{item}核价时详情布局发生变化，已停止购买')
+                layout = current_layout
+                quote, reason = read_quote(lines, item, PRODUCT_NAMES, unit)
+                if reason:
+                    return self._fail(f'{item}{reason}，已停止购买')
+                if panel is not None and panel != quote:
+                    return self._fail(f'{item}右侧详情和整页报价冲突，已停止购买')
+            if (candidate and quote != candidate) or (stage == 'detail' and previous and quote != previous):
                 return self._fail(f'{item}数量或金额变化，已停止购买')
             if timeout.reached():
                 break
@@ -251,42 +431,51 @@ class ShoppingModule:
                     return self._fail(f'{item}数量意外减少，已停止购买')
                 if stage == 'increase' and quote.quantity != previous.quantity + 1:
                     return self._fail(f'{item}加购数量异常，已停止购买')
+                if stage == 'maximum' and icons and quote.quantity != quote.available:
+                    return self._fail(f'{item}未达到可购买的最大数量，已停止购买')
                 if stage == 'increase':
                     # 只有确认件数恰好增加 1 才重新计时，最多增加到配置上限。
                     timeout = Timer(30).start()
+                    deadline = time.monotonic() + 30
                     stage = 'detail'
                 else:
                     stage = 'verify'
             if not self.limits.maximum and quote.quantity > self.limits.quantity:
                 return self._fail(f'{item}超过每种数量上限，已停止购买')
             if remaining is not None and quote.total > remaining:
-                if self.auto.press_key('esc') is False:
+                navigation.check_frame()
+                if not self.auto.verified_escape(deadline):
                     return self._fail(f'{item}超出剩余预算，未能关闭购买页')
                 time.sleep(0.3)
                 return self._skip(f'{item}需 {quote.total} 通用银，超出剩余预算，跳过')
-            if stage == 'detail' and self.limits.maximum:
-                if not self.auto.click_element('最大', 'text', crop=self.MAXIMUM, include=False, is_log=False):
-                    return self._fail(f'{item}无法选择最大数量，已停止购买')
-                previous = quote
-                stage = 'maximum'
-                time.sleep(0.3)
-                continue
-            if (stage == 'detail' and quote.quantity < self.limits.quantity
-                    and (remaining is None or quote.total + quote.unit <= remaining)):
-                # 只点数量栏内唯一的文字加号，不根据猜测的固定坐标点击。
-                if has_increment(lines) and (
-                        self.auto.find_element('+', 'text', crop=self.QUANTITY_ROW, include=False, is_log=False)):
-                    if not self.auto.click_element('+', 'text', crop=self.QUANTITY_ROW, include=False, is_log=False):
-                        return self._fail(f'{item}加购操作未确认，已停止购买')
+            can_increase = not icons or quote.quantity < quote.available
+            can_add_one = (quote.quantity < self.limits.quantity
+                           and (remaining is None or quote.total + quote.unit <= remaining))
+            if stage == 'detail' and can_increase and (self.limits.maximum or can_add_one):
+                try:
+                    navigation.check_frame()
+                    adjustment = self._adjust_quantity(icons, lines, deadline)
+                except StaleInput:
+                    if not navigation.discard_stale(motion_only=True):
+                        raise
                     previous = quote
-                    stage = 'increase'
-                    time.sleep(0.2)
+                    continue
+                if adjustment is False:
+                    return self._fail(f'{item}加购操作未确认，已停止购买')
+                if adjustment:
+                    previous = quote
+                    navigation.sent()
+                    stage = adjustment
+                    time.sleep(0.3)
                     continue
                 self.notes.append(f'{item}未确认加号，按 {quote.quantity} 件核对')
-            if candidate is None:
+            if candidate_stamp is None:
                 candidate = quote
+                candidate_stamp = stamp
                 stage = 'verify'
             else:
+                if candidate_stamp != stamp:
+                    raise InputChanged('两次核价期间键鼠状态变化，本件未提交')
                 button = self.auto.read_text_from_crop(crop=self.PURCHASE, is_log=False)
                 if not unique_button(button, '购买'):
                     return self._fail(f'{item}购买按钮不明确，已停止购买')
@@ -295,33 +484,50 @@ class ShoppingModule:
                     break
                 # 在发出输入前记录待确认金额。抛出停止异常、失去窗口或回执时绝不重试。
                 self.pending = quote.total
+                self.halt_queue = True
                 self._report()
                 try:
+                    navigation.check_frame()
                     sent = self.auto.click_element('购买', 'text', crop=self.PURCHASE, include=False,
-                                                   need_ocr=False, is_log=False, action='verified_click')
-                except ConfirmationInterrupted:
+                                                   need_ocr=False, is_log=False, action='verified_click', deadline=deadline)
+                except DeliveryUncertain:
+                    self._report("购买结果未确认，请勿重复提交")
+                    raise
+                except ConfirmationInterrupted as exc:
                     self.pending = 0
+                    self.halt_queue = False
                     self._report('确认期间检测到键鼠活动，本件未提交')
+                    if isinstance(exc, StaleInput) and navigation.discard_stale(motion_only=True):
+                        candidate_stamp = None
+                        continue
                     raise
                 if not sent:
                     return self._fail(f'{item}提交未确认，已停止购买')
+                navigation.sent()
+                navigation.stamp = self.auto.input_handler.last_input()
+                if navigation.stamp is None:
+                    raise InputChanged('购买后无法核对键鼠状态，请核对结果')
                 stage = 'result'
             time.sleep(0.2)
 
         if stage == 'maximum':
             return self._fail(f'{item}最大数量未确认，已停止购买')
+        if stage == 'result' and layout == 'icons':
+            return self._fail(f'{item}回执或返回常规物资未确认，请勿重复购买')
         return self._fail(f'购买{item}超时，已停止购买')
 
-    def scroll_once(self):
-        total = len(self.scroll_fallback_points)
-        for offset in range(total):
-            idx = (self.scroll_point_index + offset) % total
-            x, y = self.scroll_fallback_points[idx]
-            sx = int(x / self.auto.scale_x)
-            sy = int(y / self.auto.scale_y)
-            self.auto.move_to(sx, sy)
-            # 旧版滚轮接口不返回结果，交由下一帧核对，避免连续滚动三个位置。
-            if self.auto.mouse_scroll(sx, sy, -1200, time_out=0.8) is not False:
-                self.scroll_point_index = (idx + 1) % total
-                return True
-        return False
+    def _record_order(self, order):
+        self.spent += self.pending
+        self.pending = 0
+        self.halt_queue = False
+        self.purchased += order.quantity
+        self._report()
+
+    def scroll_once(self, deadline):
+        x, y = self.scroll_fallback_points[self.scroll_point_index]
+        sx, sy = int(x / self.auto.scale_x), int(y / self.auto.scale_y)
+        # 核对帧已消耗，不能复用同一帧换位置重试。
+        if not self.auto.verified_scroll(sx, sy, -1200, deadline=deadline):
+            return False
+        self.scroll_point_index = (self.scroll_point_index + 1) % len(self.scroll_fallback_points)
+        return True

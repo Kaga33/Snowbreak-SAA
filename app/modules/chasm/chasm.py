@@ -1,8 +1,26 @@
+import re
 import time
 from datetime import datetime, timedelta
 
 from app.common.config import config
+from app.common.confirmation import HomeTimeout, NavigationCheck, raw_ocr
+from app.common.screen_labels import crop, screen_labels
 from app.modules.automation.timer import Timer
+from app.modules.chasm.rank_return import HEADER, READY, STAGE, RankReturn
+
+ATTEMPTS = (1640, 568, 1850, 609)
+QUICK = crop((1236, 943, 1552, 1080))
+
+
+def _remaining_attempts(auto):
+    rows = auto.read_text_from_crop(crop=crop(ATTEMPTS), is_log=False)
+    labels = screen_labels(auto, rows, ATTEMPTS)
+    if len(labels) != 1 or not .9 <= labels[0][1] <= 1:
+        return None
+    match = re.fullmatch(r"测评次数[：:]([0-9])/([1-9])", labels[0][0])
+    if not match or int(match[1]) > int(match[2]):
+        return None
+    return int(match[1])
 
 
 class ChasmModule:
@@ -11,33 +29,50 @@ class ChasmModule:
         self.logger = logger
         self.is_log = False
         self.report_detail = ""
+        self.halt_queue = False
+        self.claimed = False
 
     def run(self):
         self.report_detail = ""
+        self.halt_queue = self.claimed = False
         if not self.is_in_time_range():
             self.report_detail = "当前不在拟境开放时段"
             self.logger.info('当前未开放拟境，已跳过')
             return None
         self.is_log = config.isLog.value
         self.report_detail = "进入拟境前未确认游戏主页"
-        self.auto.back_to_home()
+        if self.auto.back_to_home() is False:
+            raise HomeTimeout("进入拟境前未确认主页")
         result = self.chasm()
+        route = None
         if result is True:
             result = self.receive_reward()
+            if result is True:
+                route = RankReturn(claimed=self.claimed)
+        if self.halt_queue:
+            return False
         try:
-            self.auto.back_to_home()
+            if self.auto.back_to_home(route=route) is False:
+                raise HomeTimeout("拟境返回主页未确认")
         except Exception:
+            if route is not None:
+                self.report_detail += "，" + route.status
             self.report_detail += "，返回主页未确认"
             raise
         return result
 
+    @raw_ocr()
     def chasm(self):
         timeout = Timer(50).start()
+        deadline = time.monotonic() + 50
         enter_second = False
+        entered = False
         pending = False
+        navigation = NavigationCheck(self.auto)
         while not timeout.reached():
             self.report_detail = "拟境截图失败，请检查游戏窗口"
             if self.auto.take_screenshot() is None:
+                self.halt_queue = True
                 self.logger.error("精神拟境截图失败")
                 return False
 
@@ -60,14 +95,23 @@ class ChasmModule:
                     pending = False
                     time.sleep(2)
                 continue
-            if self.auto.click_element("快速测评", "text", include=False, crop=(1236 / 1920, 943 / 1080, 1552 / 1920, 1),
-                                       is_log=self.is_log):
-                pending = True
-                time.sleep(1)
+            quick = self.auto.find_element("快速测评", "text", include=False, crop=QUICK, is_log=self.is_log)
+            ready = self.auto.find_element("准备作战", "text", crop=crop(READY), include=False, is_log=self.is_log)
+            attempts = _remaining_attempts(self.auto) if quick or ready else None
+            if attempts == 0 and ready:
+                self.logger.info("测评次数为零，跳过快速测评，只检查排行奖励")
+                return True
+            if quick:
+                if not attempts:
+                    self.halt_queue = True
+                    self.report_detail = "无法确认剩余测评次数，未发起快速测评"
+                    return False
+                pending = self.auto.click_element_with_pos(quick, action="verified_click", deadline=deadline)
+                if pending:
+                    time.sleep(1)
                 continue
             # 切换对手的过渡画面也没有“快速测评”，不能单凭缺少按钮判定完成。
-            if self.auto.find_element("准备作战", "text", crop=(
-                    1675 / 1920, 988 / 1080, 1833 / 1920, 1051 / 1080), is_log=self.is_log):
+            if ready:
                 if enter_second or not self.is_after_wednesday_4am():
                     return True
                 if self.auto.click_element("稳定值", "text", crop=(220 / 2560, 410 / 1440, 430 / 2560, 480 / 1440),
@@ -76,16 +120,18 @@ class ChasmModule:
                     enter_second = True
                     time.sleep(1)
                 continue
-            if self.auto.click_element("精神", "text", crop=(0, 758 / 1080, 1, 828 / 1080), is_log=self.is_log):
+            if entered:
+                time.sleep(.3)
                 continue
-            if self.auto.click_element("特别派遣", "text", crop=(181 / 1920, 468 / 1080, 422 / 1920, 541 / 1080),
-                                       is_log=self.is_log):
-                time.sleep(0.3)
-                continue
-            if self.auto.click_element("战斗", "text", crop=(1510 / 1920, 450 / 1080, 1650 / 1920, 530 / 1080),
-                                       is_log=self.is_log, extract=[(39, 39, 56), 128]):
-                time.sleep(0.3)
-                continue
+            with navigation.entrance_attempt():
+                if self.auto.click_element("精神", "text", crop=(0, 758 / 1080, 1, 828 / 1080),
+                                           is_log=self.is_log, deadline=deadline):
+                    entered = True
+                elif not self.auto.click_element("特别派遣", "text", crop=crop((181, 468, 422, 541)),
+                                                 is_log=self.is_log, deadline=deadline):
+                    self.auto.click_element("战斗", "text", crop=crop((1510, 450, 1650, 530)),
+                                            is_log=self.is_log, extract=[(39, 39, 56), 128], deadline=deadline)
+            time.sleep(.3)
 
         if pending:
             self.report_detail = "等待快速测评确认超时"
@@ -96,36 +142,47 @@ class ChasmModule:
         self.logger.error("精神拟境超时")
         return False
 
+    @raw_ocr()
     def receive_reward(self):
         timeout = Timer(10).start()
-        claimed = False
+        deadline = time.monotonic() + 10
+        opened = False
+        navigation = NavigationCheck(self.auto)
         while not timeout.reached():
-            self.report_detail = "已检查测评，排行奖励截图失败"
+            self.report_detail = "已点领取，排行奖励结果未确认" if self.claimed else "已检查测评，排行奖励截图失败"
             if self.auto.take_screenshot() is None:
+                self.halt_queue = True
                 self.logger.error("领取拟境奖励时截图失败")
                 return False
-            self.report_detail = "已检查测评，未确认排行奖励页"
-            if claimed:
-                self.report_detail = "已点领取，未确认排行奖励结果"
+            if self.claimed:
                 if self.auto.find_element('获得道具', 'text', crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
                                           is_log=self.is_log):
                     self.report_detail = "已检查测评，排行领奖后见到道具提示"
                     return True
+                time.sleep(.2)
                 continue
-            if self.auto.find_element('排行奖励', 'text', crop=(0, 0, 233 / 1920, 118 / 1080), is_log=self.is_log):
+            self.report_detail = "已检查测评，未确认排行奖励页"
+            if self.auto.find_element('排行奖励', 'text', crop=crop(HEADER), include=False, is_log=self.is_log):
                 if self.auto.click_element('键领取', 'text', crop=(2226 / 2560, 1300 / 1440, 2430 / 2560, 1362 / 1440),
-                                           is_log=self.is_log):
-                    claimed = True
+                                           action="verified_click", deadline=deadline, is_log=self.is_log):
+                    self.claimed = True
+                    self.report_detail = "已点领取，排行奖励结果未确认"
                     time.sleep(0.3)
                     continue
                 self.report_detail = "已检查测评和排行奖励，未触发领取"
                 return True
-            if self.auto.find_element(['拟境', '精神'], 'text', crop=(73 / 1920, 56 / 1080, 218 / 1920, 112 / 1080),
-                                      is_log=self.is_log):
-                self.auto.click_element_with_pos((int(143 / self.auto.scale_x), int(911 / self.auto.scale_y)))
-                time.sleep(1)
+            if not opened and self.auto.find_element(['拟境', '精神'], 'text', crop=crop(STAGE),
+                                                     is_log=self.is_log):
+                point = int(143 / self.auto.scale_x), int(911 / self.auto.scale_y)
+                with navigation.entrance_attempt():
+                    opened = self.auto.click_element_with_pos(point, action="verified_click", deadline=deadline)
+                    time.sleep(1)
+            else:
+                time.sleep(.2)
 
-        self.report_detail = "已点领取，等待道具提示超时" if claimed else "已检查测评，等待排行奖励页超时"
+        # 排行页未确认时也不能交给通用退回流程，否则仍可能点中背景图标。
+        self.halt_queue = True
+        self.report_detail = "已点领取，等待道具提示超时" if self.claimed else "已检查测评，等待排行奖励页超时"
         self.logger.error("领取拟境奖励超时")
         return False
 

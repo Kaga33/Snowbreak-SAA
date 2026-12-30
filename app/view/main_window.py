@@ -27,6 +27,8 @@ from ..common.icon import Icon
 from ..common.logger import logger
 from ..common.matcher import matcher
 from ..common.signal_bus import signalBus
+from ..common.utils import get_local_version
+from ..common.window_status import keep_cursor_enabled
 from ..modules.ocr import ocr
 from ..repackage.custom_message_box import CustomMessageBox
 from ..ui.daily_widgets import DARK, LIGHT
@@ -37,6 +39,18 @@ from .home import Home
 from .ocr_replacement_table import OcrReplacementTable
 from .setting_interface import SettingInterface
 from .trigger import Trigger
+
+
+def _window_title():
+    title = "SAA 日常维护版"
+    if getattr(sys, "frozen", False):
+        # 只取本地修复版的编号，不能把用户重命名的文件或完整路径写入标题和日志。
+        match = re.fullmatch(r"SAA-Daily-(修复版[0-9]+)\.exe", os.path.basename(sys.executable))
+        if match:
+            title += f" · {match[1]}"
+    if keep_cursor_enabled(sys.argv):
+        title += " · 保持光标"
+    return title
 
 
 class MainWindow(MSFluentWindow):
@@ -70,6 +84,11 @@ class MainWindow(MSFluentWindow):
 
         if self_check:
             return
+
+        version = get_local_version() or ""
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-daily\.[0-9]+)?", version):
+            version = "版本未知"
+        logger.info("已启动 %s · %s", self.windowTitle(), version)
 
         # start theme listener
         self.themeListener.start()
@@ -128,7 +147,7 @@ class MainWindow(MSFluentWindow):
         self.setMinimumSize(min(856, screen.width()), min(618, screen.height()))
         self.resize(min(1190, screen.width()), min(800, screen.height()))
         self.setWindowIcon(QIcon(':app/resource/images/logo.png'))
-        self.setWindowTitle('SAA 日常维护版')
+        self.setWindowTitle(_window_title())
 
         setThemeColor("#009989")
         self.setMicaEffectEnabled(config.get(config.micaEnabled))

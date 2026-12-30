@@ -9,7 +9,7 @@ import win32gui
 import win32ui
 
 from app.common.image_utils import ImageUtils
-from app.common.window_status import CaptureError, WindowStatus
+from app.common.window_status import CaptureError, WindowStatus, quiet_blank_active
 from app.modules.automation.timer import Timer
 
 
@@ -190,7 +190,7 @@ class Screenshot:
                     self.failure = exc.status
                 else:
                     self.failure = WindowStatus.DENIED if getattr(exc, "winerror", None) == 5 else WindowStatus.FAILED
-            if self.logger:
+            if self.logger and not (self.failure is WindowStatus.BLANK and quiet_blank_active.get()):
                 self.logger.error("截图失败：%s。%s", self.failure.title, self.failure.detail)
             return None
 

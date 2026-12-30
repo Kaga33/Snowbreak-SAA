@@ -49,7 +49,7 @@
 
 - 公开发行包内置示意头像。本地可选的 `portraits/<装甲代号>.png` 独立于代码。角色及图像权利归原权利人，未核实对外分发授权。请勿把本机图包并入源码或公开发布。
 - [取景表](../app/ui/portrait_pack.py)按代号记录图片指纹、眼睛中点和边长。取景以图宽 216 为基准，双眼位于方框距上沿约 53% 处。启动时由后台线程读本地图片，Qt 在内存中保留小图。程序不联网取图，不读游戏文件，不改写原图。
-- 图包可选。单张缺失、内容与代号不符或解码失败时，仅该装甲使用[内置示意头像](../app/ui/operative_portraits.py)。恢复图包后重启即可。运行 `--self-check` 时，存在 `portraits` 目录就要求整包完好，未安装该目录时按内置模式检查。
+- 图包可选。换用新的便携目录时，将已有的 `portraits` 文件夹放到当前可执行文件旁，源码模式则放到 `SAA.py` 旁。单张缺失、内容与代号不符或解码失败时，仅该装甲使用[内置示意头像](../app/ui/operative_portraits.py)。恢复图包后重启即可。运行 `--self-check` 时，存在 `portraits` 目录就要求整包完好，未安装该目录时按内置模式检查。
 - 新增装甲时先核实个人故事、代号及国服首发日期，补充 `app/common/operative_release.py`、日期来源、取景和内置示意头像。用 `test_operatives.py`、`test_operative_release.py`、`test_portrait_pack.py`、`test_operative_portraits.py` 和 `test_daily_workspace.py` 检查名单、错图回退、缩放、长代号和选择顺序。
 
 ## 本地数据与兼容

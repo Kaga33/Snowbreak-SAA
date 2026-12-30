@@ -2,6 +2,7 @@
 import sys
 import unittest
 from contextlib import ExitStack
+from itertools import count
 from unittest.mock import Mock, patch
 
 import cv2
@@ -9,13 +10,16 @@ import cv2
 from app.common.config import config
 from app.common.confirmation import raw_ocr, raw_text_required
 from app.common.image_utils import ImageUtils
+from app.common.window_status import WindowStatus
 from app.modules.automation import automation
 from app.modules.automation.input import Input
 from app.modules.collect_supplies.collect_supplies import CollectSuppliesModule
+from app.modules.enter_game.enter_game import EnterGameModule
 from app.modules.get_reward import task_receipt
 from app.modules.ocr.ocr import OCR
 from app.modules.shopping.shopping import ShoppingModule
 from app.modules.use_power.use_power import UsePowerModule
+from app.view.home import StartThread
 
 if __package__:
     from .test_reward_ocr import FONT, frame
@@ -60,6 +64,9 @@ class PurchaseOcrTests(unittest.TestCase):
         p(patch.object(config, "save"))
         p(patch.object(automation, "ocr", engine))
         p(patch.object(Input, "last_input", return_value=42))
+        auto.input_handler = Input(0, auto.logger)
+        idle_clock = p(patch("app.common.confirmation.time"))
+        idle_clock.monotonic.side_effect = count(0, .1)
         settings = p(patch.object(automation, "config"))
         settings.showScreenshot.value = False
         ocr_config = p(patch.object(sys.modules[OCR.__module__], "config"))
@@ -150,10 +157,12 @@ class PurchaseOcrTests(unittest.TestCase):
                         self.assertIs(shop.run(), expected, shop.report_detail)
                     self.assertEqual(shop.spent, 1000 if expected else 0)
                     calls = [c for c in auto.move_click.call_args_list if "confirmed_input" in c.kwargs]
-                    self.assertEqual(len(calls), 1 if expected else 0)
+                    self.assertEqual(len(calls), 3 if expected else 2)
+                    for call in calls:
+                        self.assertEqual(call.kwargs["confirmed_input"], 42)
+                        self.assertIn("deadline", call.kwargs)
                     if expected:
-                        self.assertEqual(calls[0].kwargs["confirmed_input"], 42)
-                        x, y = calls[0].args
+                        x, y = calls[-1].args
                         self.assertTrue(1740 <= x / scale <= 1828 and 993 <= y / scale <= 1038)
                     else:
                         self.assertIn("超出剩余预算", shop.report_detail)
@@ -187,12 +196,161 @@ class PurchaseOcrTests(unittest.TestCase):
                     self.assertLess(abs(y / scale - center[1]), 22)
                 self.assertFalse(raw_text_required.get())
 
-    def test_pc_logistics_reuses_lower_row_box_at_both_scales(self):
+    def test_station_recovers_from_partial_lobby_and_clipped_labels_with_real_ocr(self):
+        auto = self.auto
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                auto.move_click.reset_mock()
+                auto.screenshot.screenshot.side_effect = [
+                    frame(scale, ("基地", 1630, 705), ("供应站", 188, 573)),
+                    frame(scale, ("基地", 1650, 705), ("任务", 1460, 350), ("供应站", 188, 573)),
+                    frame(scale, ("补给", 338, 70), ("每日物资配给箱", 365, 652), ("已领取", 360, 719)),
+                ]
+                module = CollectSuppliesModule(auto, auto.logger)
+                self.assertTrue(module.station_power(), module.report_detail)
+                self.assertIn("显示已领取", module.station_note)
+                auto.move_click.assert_called_once()
+                click = auto.move_click.call_args
+                self.assertEqual(click.kwargs["confirmed_input"], 42)
+                self.assertLess(abs(click.args[0] / scale - 188), 46)
+                self.assertLess(abs(click.args[1] / scale - 573), 22)
+                auto.press_key.assert_not_called()
+
+    def test_4k_login_through_friends_return_and_station_reaches_the_next_task(self):
+        auto = self.auto
+        auto.input_handler.navigation_context = Mock(return_value=(auto.hwnd, (100, 100)))
+        for key in ("CheckBox_mail", "CheckBox_fish_bait", "CheckBox_dormitory", "CheckBox_redeem_code",
+                    "CheckBox_station_zero", "inform_message"):
+            item = getattr(config, key)
+            self.stack.callback(setattr, item, "value", item.value)
+            item.value = False
+        self.stack.enter_context(patch.object(automation.matcher, "scales", {}))
+        self.stack.enter_context(patch("app.common.image_utils.win32gui.GetClientRect",
+                                       return_value=(0, 0, 3840, 2160)))
+        icon = cv2.resize(ImageUtils.read_image("app/resource/images/reward/home.png", cv2.IMREAD_COLOR),
+                          None, fx=2, fy=2)
+
+        def with_home_icon(scene):
+            canvas = scene[0].copy()
+            x, y = 3280, 85
+            canvas[y:y + icon.shape[0], x:x + icon.shape[1]] = icon
+            return canvas, *scene[1:]
+
+        start = frame(2, ("开始游戏", 960, 950))
+        # 两处文字在原始窄框边缘。登录能确认的大厅，回主页和进入物资时也要能确认。
+        home = frame(2, ("基地", 1650, 705), ("任务", 1460, 350), ("供应站", 188, 573))
+        friends = with_home_icon(frame(2, ("好友", 77, 31), ("我的好友", 121, 138), ("一键收赠", 1791, 1031)))
+        transition = frame(2, ("基地", 1630, 705), ("供应站", 188, 573))
+        supply = with_home_icon(frame(2, ("补给", 338, 70), ("每日物资配给箱", 365, 652), ("已领取", 360, 719)))
+        auto.screenshot.failure = WindowStatus.BLANK
+        auto.screenshot.screenshot.side_effect = [
+            None, start, start, None, home, home, home, friends, friends, friends,
+            friends, home, transition, home, supply, supply, home,
+        ]
+        later = Mock()
+        later.return_value.run.return_value = True
+        later.return_value.report_detail = "模拟后续任务"
+        worker = StartThread([("自动登录", EnterGameModule), ("领取物资", CollectSuppliesModule), ("任务奖励", later)])
+        worker.auto = auto
+        worker.logger = auto.logger
+        worker.init_auto = Mock(return_value=True)
+        worker.notify_power = Mock()
+        worker.run()
+        self.assertEqual(worker.outcome, "end", worker.report.as_text())
+        self.assertIn("已点好友收赠", worker.report.rows[1].detail)
+        self.assertIn("配给箱显示已领取", worker.report.rows[1].detail)
+        later.return_value.run.assert_called_once()
+        auto.press_key.assert_not_called()
+        self.assertEqual(auto.move_click.call_count, 6)
+        for click, (x, y) in zip(auto.move_click.call_args_list,
+                                 ((960, 950), (330, 486), (1791, 1031), (1650, 60), (188, 573), (1650, 60)),
+                                 strict=True):
+            self.assertLess(abs(click.args[0] / 2 - x), 55)
+            self.assertLess(abs(click.args[1] / 2 - y), 33)
+            if x != 1650:
+                self.assertEqual(click.kwargs["confirmed_input"], 42)
+
+    def test_4k_missing_gift_and_unlabelled_price_still_reach_routine_and_remaining_tasks(self):
+        """用人工文字还原实机入口和第二屏。付款、速战与后续三个任务都不能调用真实输入。"""
+        auto = self.auto
+        for key, value in (("ComboBox_power_usage", 1), ("CheckBox_is_use_power", False),
+                           ("CheckBox_mail", False), ("CheckBox_fish_bait", False), ("inform_message", False),
+                           ("CheckBox_dormitory", False), ("CheckBox_redeem_code", False), ("CheckBox_station_zero", False)):
+            option = getattr(config, key)
+            self.stack.callback(setattr, option, "value", option.value)
+            option.value = value
+        self.stack.enter_context(patch("app.common.image_utils.win32gui.GetClientRect",
+                                       return_value=(0, 0, 3840, 2160)))
+        self.stack.enter_context(patch.object(automation.matcher, "scales", {}))
+        shop_data = {"home_interface_shopping": {"CheckBox_buy_15": True},
+                     "daily_shop_limits": {"budget": 0, "unlimited": True, "maximum": True, "quantity": 1}}
+        self.stack.enter_context(patch.object(config, "toDict", return_value=shop_data))
+        home = frame(2, ("基地", 1630, 711), ("任务", 1490, 350), ("供应站", 188, 573),
+                     ("商店", 1801, 1028), ("战斗", 1586, 493))
+        missing = frame(2, ("加载", 950, 600))
+        friends = frame(2, ("我的好友", 121, 138), ("好友申请", 122, 250), ("黑名单", 106, 475),
+                        ("我的好友", 59, 1031), ("16/100", 177, 1032))
+        station = frame(2, ("补给", 338, 70), ("每日物资配给箱", 365, 652), ("0", 360, 719))
+        store = ("常规物资", 154, 165)
+        first = frame(2, store, ("普通战斗记录", 1088, 588))
+        second = frame(2, store, ("光纤轴突", 776, 914))
+        panel = frame(2, store, ("光纤轴突", 776, 914), ("普通战斗记录", 1088, 588),
+                      ("光纤轴突", 1605, 100), ("最大", 1834, 854), ("总额", 1541, 938), ("500", 1674, 938),
+                      ("购买", 1782, 1013))
+        routine = ("常规行动", 412, 1024)
+        card = frame(2, routine, ("后勤获取", 960, 740), ("浴火之战", 959, 820))
+        level = frame(2, ("浴火之战", 132, 209), ("噩梦", 475, 495), ("深渊", 891, 607))
+        auto.screenshot.screenshot.side_effect = [
+            home, home, home, missing, *([friends] * 6), home, home, station, home,
+            home, home, first, first, missing, second, panel, panel, panel, panel, home,
+            home, home, missing, frame(2, ("常规行动", 1704, 600)), frame(2, routine),
+            card, card, level, level, frame(2, ("恢复感知", 1265, 338)), home,
+        ]
+        rest = []
+        for name in ("角色碎片", "精神拟境", "任务奖励"):
+            later = Mock()
+            later.return_value.run.return_value = True
+            later.return_value.report_detail = "模拟后续任务"
+            rest.append((name, later))
+        auto.input_handler.navigation_context = Mock(return_value=(auto.hwnd, (100, 100)))
+        worker = StartThread([("自动登录", EnterGameModule), ("领取物资", CollectSuppliesModule),
+                              ("商店购买", ShoppingModule), ("常规后勤", UsePowerModule), *rest])
+        worker.auto, worker.logger = auto, auto.logger
+        worker.init_auto = Mock(return_value=True)
+        worker.run()
+        report = worker.report
+        self.assertEqual([row.state for row in report.rows], ["已完成", "已跳过", "未完成"] + ["已完成"] * 4,
+                         report.as_text())
+        self.assertIn("未显示收赠按钮", report.rows[1].detail)
+        self.assertIn("总额行未读到", report.rows[2].detail)
+        self.assertNotIn("16/100", report.as_text())
+        self.assertEqual(worker.outcome, "failed")  # 购买未完成，取消结束动作
+        for _, later in rest:
+            later.return_value.run.assert_called_once()
+        expected = [(330, 486), (188, 573), (1801, 1028), (154, 165), (776, 914),
+                    (1586, 493), (1704, 600), (959, 820), (891, 607)]
+        self.assertEqual(auto.move_click.call_count, len(expected))
+        for click, (cx, cy) in zip(auto.move_click.call_args_list, expected, strict=True):
+            x, y = click.args
+            self.assertEqual(click.kwargs["confirmed_input"], 42)
+            self.assertLess(abs(x / 2 - cx), 60)
+            self.assertLess(abs(y / 2 - cy), 22)
+        self.assertEqual([c.args for c in auto.press_key.call_args_list], [("esc",), ("esc",)])
+        self.assertEqual(auto.mouse_scroll.call_count, 1)
+
+    def test_pc_logistics_from_low_contrast_battle_to_lower_row_at_both_scales(self):
         auto = self.auto
         for scale in (1, 2):
             with self.subTest(scale=scale):
                 auto.move_click.reset_mock()
                 auto.mouse_scroll.reset_mock()
+                # 旧的深色过滤会把低对比度背景与字合为同色。在同一位置直接读原始文字。
+                home = frame(scale, ("基地", 1630, 711), ("任务", 1490, 350), ("战斗", 1586, 493))
+                lobby = home[0].copy()
+                region = lobby[450 * scale:530 * scale, 1510 * scale:1650 * scale]
+                region[:] = cv2.convertScaleAbs(region, alpha=-.28, beta=257)
+                self.assertEqual(ImageUtils.extract_letters(region, (39, 39, 56), 128).min(), 255)
+                menu = frame(scale, ("常规行动", 1710, 560))
                 routine = ("常规行动", 391, 1024)
                 card = frame(scale, routine, ("后勤获取", 960, 740), ("浴火之战", 958, 820))
                 title = ("浴火之战", 132, 209)
@@ -200,6 +358,7 @@ class PurchaseOcrTests(unittest.TestCase):
                               ("恐惧", 1440, 607), ("噩梦", 1859, 495))
                 target = frame(scale, title, ("恐惧", 57, 607), ("噩梦", 475, 495), ("深渊", 891, 607))
                 auto.screenshot.screenshot.side_effect = [
+                    (lobby, *home[1:]), home, menu, menu,
                     frame(scale, routine), card, card, frame(scale), board, board, target, target,
                     frame(scale, ("恢复感知", 1265, 338)),
                 ]
@@ -209,8 +368,9 @@ class PurchaseOcrTests(unittest.TestCase):
                 auto.mouse_scroll.assert_called_once()
                 self.assertEqual(auto.mouse_scroll.call_args.args, (1280 * scale, 720 * scale, -8500))
                 self.assertEqual(auto.mouse_scroll.call_args.kwargs["confirmed_input"], 42)
-                self.assertEqual(auto.move_click.call_count, 2)
-                for c, center in zip(auto.move_click.call_args_list, [(958, 820), (891, 607)]):
+                self.assertEqual(auto.move_click.call_count, 4)
+                centers = [(1586, 493), (1710, 560), (958, 820), (891, 607)]
+                for c, center in zip(auto.move_click.call_args_list, centers):
                     x, y = c.args
                     self.assertEqual(c.kwargs["confirmed_input"], 42)
                     self.assertLess(abs(x / scale - center[0]), 55)
