@@ -7,7 +7,7 @@ import time
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QSize, Qt, QTimer
+from PyQt5.QtCore import QRect, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QIcon, QImage, QPixmap
 from PyQt5.QtWidgets import QApplication, QFrame, QSizePolicy
 from qfluentwidgets import FluentIcon as FIF
@@ -51,6 +51,26 @@ def _window_title():
     if keep_cursor_enabled(sys.argv):
         title += " · 保持光标"
     return title
+
+
+def _window_placement(position, screens):
+    """沿用仍在当前桌面内的逻辑坐标。缩放或换屏后须能看到完整窗口。"""
+    screen = screens[0]
+    restored = False
+    if isinstance(position, (tuple, list)) and len(position) == 2 and all(type(v) is int for v in position):
+        x, y = position
+        for area in screens:
+            if area.left() <= x <= area.right() and area.top() <= y <= area.bottom():
+                screen = area
+                restored = True
+                break
+    size = QSize(1190, 800).boundedTo(screen.size())
+    rect = QRect(screen.topLeft(), size)
+    if restored:
+        rect.moveTo(min(x, screen.right() + 1 - size.width()), min(y, screen.bottom() + 1 - size.height()))
+    else:
+        rect.moveCenter(screen.center())
+    return screen, rect
 
 
 class MainWindow(MSFluentWindow):
@@ -143,9 +163,10 @@ class MainWindow(MSFluentWindow):
             logger.exception("文字识别无法初始化，请检查模型文件及运行环境")
 
     def initWindow(self):
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.setMinimumSize(min(856, screen.width()), min(618, screen.height()))
-        self.resize(min(1190, screen.width()), min(800, screen.height()))
+        screens = [screen.availableGeometry() for screen in QApplication.screens()]
+        screen, rect = _window_placement(config.position.value, screens)
+        self.setMinimumSize(QSize(856, 618).boundedTo(screen.size()))
+        self.resize(rect.size())
         self.setWindowIcon(QIcon(':app/resource/images/logo.png'))
         self.setWindowTitle(_window_title())
 
@@ -159,13 +180,8 @@ class MainWindow(MSFluentWindow):
         self.splashScreen.setIconSize(QSize(150, 150))
         self.splashScreen.raise_()
 
-        position = config.position.value
-        if isinstance(position, (tuple, list)) and len(position) == 2 and all(type(v) is int for v in position):
-            self.move(position[0], position[1])
-            self.show()
-        else:
-            self.move(screen.center() - self.rect().center())
-            self.show()
+        self.move(rect.topLeft())
+        self.show()
         QApplication.processEvents()
 
     def resizeEvent(self, e):

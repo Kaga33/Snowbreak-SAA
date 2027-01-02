@@ -1,5 +1,6 @@
 import json
 import os
+from itertools import chain
 
 import cv2
 import numpy as np
@@ -35,7 +36,9 @@ class Matcher:
                 try:
                     # 打开并读取 JSON 文件
                     with open(file_path, 'r', encoding='utf-8') as file:
-                        self.scales = json.load(file)  # 将 JSON 数据加载到 self.scales
+                        saved = json.load(file)
+                        if isinstance(saved, dict):
+                            self.scales = saved
                     # print("scale_cache.json 文件已加载，数据已赋值给 self.scales。")
                 except Exception as e:
                     print(f"读取 scale_cache.json 文件时出错: {e}")
@@ -100,7 +103,7 @@ class Matcher:
             step_confidences.append(float(confidence))
         return step_confidences, step_boxes
 
-    def match(self, template_path: str, target: cv2.typing.MatLike):
+    def match(self, template_path: str, target: cv2.typing.MatLike, *, client_size=None, threshold=None):
         template = ImageUtils.read_image(template_path, cv2.IMREAD_UNCHANGED)
         mask = ImageUtils.get_template_mask(template)
 
@@ -116,46 +119,34 @@ class Matcher:
         orig_h, orig_w = target.shape[:2]
         # print(f"{template_path=},{template.shape=},{target.shape=}")
 
-        if config.saveScaleCache.value:
-            scale = self.scales.get(template_path, None)
-        else:
-            scale = None
-        if scale is None:
-            boxes = []
-            confidences = [0]
-            for i in range(self.scale_steps):
-                scale = self.max_scale - i * self.scale_factor
-                step_confidences, step_boxes = self.step(
-                    scale,
-                    orig_w,
-                    orig_h,
-                    tpl_w,
-                    tpl_h,
-                    template,
-                    target,
-                    mask
-                )
-                if len(step_confidences) == 0:
-                    continue
-                if max(step_confidences) > max(confidences):
-                    confidences = step_confidences
-                    boxes = step_boxes
-                    self.scales[template_path] = scale
-                    # print(f"if的scale：{self.scales[template_path]}")
-                    if min(confidences) > self.early_stop_threshold:
-                        break
-        else:
-            # print(f'else的scale:{self.scales[template_path]}')
-            confidences, boxes = self.step(
-                scale,
-                orig_w,
-                orig_h,
-                tpl_w,
-                tpl_h,
-                template,
-                target,
-                mask
-            )
+        # 用取帧时的完整客户区确定比例。主屏尺寸可能与游戏窗口无关，局部裁剪也没有基准尺寸。
+        key, upper, steps = template_path, self.max_scale, self.scale_steps
+        nominal = None
+        if client_size is not None:
+            width, height = client_size
+            if width <= 0 or height <= 0:
+                return []
+            nominal = max(1920 / width, 1080 / height)
+            upper = round(nominal + .5, 2)
+            steps = round(upper / self.scale_factor)
+            key = f"{width}x{height}:{template_path}"
+
+        # 缓存只决定尝试顺序。比例过期、匹配失败或未达调用方阈值时继续完整搜索。
+        cached = self.scales.get(key) if config.saveScaleCache.value else None
+        preferred = dict.fromkeys(s for s in (cached, nominal) if type(s) in (int, float) and 0 < s <= upper)
+        search = (upper - i * self.scale_factor for i in range(steps))
+        boxes, confidences = [], []
+        best = 0
+        for scale in chain(preferred, (s for s in search if s not in preferred)):
+            scores, candidates = self.step(scale, orig_w, orig_h, tpl_w, tpl_h, template, target, mask)
+            if not scores or max(scores) <= best:
+                continue
+            best = max(scores)
+            confidences, boxes = scores, candidates
+            if config.saveScaleCache.value:
+                self.scales[key] = scale
+            if best >= (threshold or 0) and (best if scale in preferred else min(scores)) > self.early_stop_threshold:
+                break
 
         if len(boxes) == 0:
             return []

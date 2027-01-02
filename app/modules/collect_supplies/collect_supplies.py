@@ -9,6 +9,7 @@ import numpy as np
 from app.common.config import config
 from app.common.confirmation import (
     ConfirmationInterrupted,
+    DeliveryUncertain,
     InputBusy,
     InputChanged,
     NavigationCheck,
@@ -27,6 +28,7 @@ from app.modules.get_reward.task_receipt import (
     TaskReceipt,
     read_receipt,
 )
+from app.modules.use_power.abyss import BATTLE_ENTRY, read_entry
 
 # 以 1920×1080 客户区为基准。标题、选项和操作按钮不能混用。
 FRIENDS_HEADER = (8 / 1920, 2 / 1080, 168 / 1920, 80 / 1080)
@@ -148,6 +150,49 @@ def _has_item_overlay(auto):
                and CLOSE_TEXT in "".join(row[0].split()) for row in rows or ())
 
 
+class PackReturn:
+    """只在配给箱已打开且尚未提交时使用。每层各确认两帧，最多操作一次。"""
+
+    def __init__(self):
+        self.escaped = self.sent = False
+        self.previous = self.navigation = None
+
+    @staticmethod
+    def _stable(previous, scale, target):
+        if not previous or previous[0] != scale:
+            return False
+        last = previous[1]
+        if last == "详情" or target == "详情":
+            return last == target
+        return all(abs(a - b) * s <= 2 for a, b, s in zip(last, target, scale))
+
+    def update(self, auto, deadline):
+        previous, self.previous = self.previous, None
+        if self.sent or time.monotonic() >= deadline or _has_item_overlay(auto):
+            return
+        target = daily_pack.return_target(auto)
+        if target is None or (target == "详情" and self.escaped):
+            return
+        if self.navigation is None:
+            self.navigation = NavigationCheck(auto)
+        with self.navigation.entrance_attempt():
+            self.navigation.check_frame()
+            scale = auto.scale_x, auto.scale_y
+            if not self._stable(previous, scale, target):
+                self.previous = scale, target
+                return
+            auto.check_running()
+            if target == "详情":
+                self.escaped = auto.verified_escape(deadline)
+                if self.escaped:
+                    self.navigation.sent()
+                    auto.logger.info("已在未提交的配给箱详情按一次返回，等待供应站列表")
+            else:
+                self.sent = auto.click_element_with_pos(target, action="verified_click", deadline=deadline)
+                if self.sent:
+                    auto.logger.info("已确认供应站列表并点击主页图标，等待大厅")
+
+
 def _mail_button(auto):
     """允许按钮在左下方移动，排除旁边的删除按钮、右侧单封邮件和正文。"""
     rows = auto.read_text_from_crop(crop=crop(MAIL_ACTIONS), is_log=False)
@@ -229,8 +274,10 @@ class CollectSuppliesModule:
         self.is_log = False
         self.report_detail = ""
         self.mail_note = ""
+        self.fish_note = ""
         self.friend_note = ""
         self.station_note = ""
+        self._pack_opened = False
         self._station_submitted = False
         self._mail_unmarked = False
         self._lost_screen = False
@@ -241,8 +288,10 @@ class CollectSuppliesModule:
         self._lost_screen = False
         self.halt_queue = False
         self.mail_note = ""
+        self.fish_note = ""
         self.friend_note = ""
         self.station_note = ""
+        self._pack_opened = False
         self.report_detail = "检查游戏主页时中断"
         steps = []
         if self.free_only:
@@ -296,7 +345,11 @@ class CollectSuppliesModule:
                 failed.append(name)
             # 子任务超时也必须确认已回到主页。恢复失败或用户停止时不再操作。
             self.report_detail = self._summary(f"{name}检查后未能确认主页")
-            if not self.auto.back_to_home():
+            if name == "供应站" and self._pack_opened and not self._station_submitted:
+                home = self.auto.back_to_home(route=PackReturn())
+            else:
+                home = self.auto.back_to_home()
+            if not home:
                 self.halt_queue = True
                 return False
         if failed:
@@ -313,7 +366,7 @@ class CollectSuppliesModule:
         return not failed
 
     def _summary(self, status):
-        return "，".join(filter(None, (status, self.mail_note, self.friend_note, self.station_note)))
+        return "，".join(filter(None, (status, self.mail_note, self.fish_note, self.friend_note, self.station_note)))
 
     def _frames(self, action, seconds=30, *, loading_until=None):
         """每次循环检查截止时间、更新画面，包含点击后直接 continue 的分支。"""
@@ -459,6 +512,7 @@ class CollectSuppliesModule:
         selected = claimed = direct = False
         missing_title = missing_card = entry_reads = 0
         self.station_note = ""
+        self._pack_opened = False
         self._station_submitted = False
         allow_zero = not self.free_only and config.CheckBox_station_zero.value is True
         deadline = time.monotonic() + 30
@@ -499,7 +553,8 @@ class CollectSuppliesModule:
                                                    crop=(824 / 1920, 0, 1089 / 1920, 129 / 1080),
                                                    is_log=self.is_log):
                 return True
-            if not self.auto.find_element('补给', 'text', include=False, crop=SUPPLY_HEADER, is_log=False):
+            if (not self.auto.find_element('补给', 'text', include=False, crop=SUPPLY_HEADER, is_log=False)
+                    and not (direct and daily_pack.pc_listing(self.auto))):
                 missing_title += 1
                 if not claimed and missing_title >= 5:
                     self.logger.warning("未确认补给页面，已跳过供应站领取")
@@ -548,11 +603,13 @@ class CollectSuppliesModule:
             lines = self.auto.read_text_from_crop(crop=button, is_log=False)
             if not unique_button(lines, "免费领取"):
                 if allow_zero and daily_pack.zero_card(self.auto, lines):
+                    area = daily_pack.CARD if lines else daily_pack.CARD_TITLE
                     if not self.auto.click_element(daily_pack.PACK, "text", include=False, need_ocr=False,
-                                                   crop=crop(daily_pack.CARD), action="verified_click",
+                                                   crop=crop(area), action="verified_click",
                                                    deadline=deadline, is_log=False):
                         self.station_note = "未能打开配给箱详情"
                         return False
+                    self._pack_opened = True
                     return self._buy_zero_pack(frames, deadline)
                 if allow_zero:
                     self.station_note = "未确认配给箱卡片零价，已跳过"
@@ -574,13 +631,17 @@ class CollectSuppliesModule:
 
     def _buy_zero_pack(self, frames, deadline):
         """卡片已打开。两次独立截图都核对详情和交易行，至多提交一次。"""
-        previous = stamp = None
+        previous = None
+        scale = self.auto.scale_x, self.auto.scale_y
+        navigation = NavigationCheck(self.auto)
         self.station_note = "配给箱详情未确认，未购买"
+        # 详情淡入时可能先显示购买文字，细线价签仍和背景混合。只在核价前等候，
+        # 任一帧读到不明确的金额或出现输入变化都不能重试。
+        time.sleep(.3)
         for _ in frames:
-            current = getattr(self.auto, "_input_at_capture", None)
-            if current is None or (stamp is not None and stamp != current):
-                raise ConfirmationInterrupted("配给箱核对期间收到键鼠输入")
-            stamp = current
+            navigation.check_frame()
+            if scale != (self.auto.scale_x, self.auto.scale_y):
+                raise ConfirmationInterrupted("配给箱核对期间客户区尺寸变化")
             if _has_item_overlay(self.auto):
                 self.station_note = "出现非本次购买的道具提示，未购买"
                 return False
@@ -600,9 +661,17 @@ class CollectSuppliesModule:
             if previous is None:
                 previous = offer
                 continue
-            if not self.auto.click_element("购买", "text", include=False, need_ocr=False,
-                                           crop=crop(daily_pack.PAYMENT), is_log=False,
-                                           action="verified_click", deadline=deadline):
+            self.auto.check_running()
+            try:
+                sent = self.auto.click_element("购买", "text", include=False, need_ocr=False,
+                                               crop=crop(daily_pack.PAYMENT), is_log=False,
+                                               action="verified_click", deadline=deadline)
+            except DeliveryUncertain:
+                self.halt_queue = True
+                self.station_note = "0 元配给箱购买可能已提交，请核对游戏，勿重复操作"
+                self.report_detail = self._summary("供应站结果未确认")
+                raise
+            if not sent:
                 self.station_note = "未能确认配给箱购买按钮，未购买"
                 return False
             self._station_submitted = True
@@ -626,7 +695,8 @@ class CollectSuppliesModule:
                 if not mail and self.auto.find_element("购买", "text", crop=crop(daily_pack.BUY), is_log=False):
                     continue
                 original = (_mail_page(self.auto) if mail else
-                            self.auto.find_element("补给", "text", include=False, crop=SUPPLY_HEADER, is_log=False))
+                            self.auto.find_element("补给", "text", include=False, crop=SUPPLY_HEADER, is_log=False)
+                            or daily_pack.pc_listing(self.auto))
                 if original or self.auto.is_home():
                     if mail:
                         self.mail_note = "邮件领取后见到道具提示"
@@ -726,13 +796,33 @@ class CollectSuppliesModule:
     @raw_ocr()
     def receive_fish_bait(self):
         # 页面可默认选中某个标签，但同一入口不在加载期间反复点击。
-        stage = '主页'
+        self.fish_note = ""
         receipt = None
         deadline = time.monotonic() + 30
         title = crop((36, 103, 163, 155))
         button = crop((22, 965, 227, 1030))
-        navigation = NavigationCheck(self.auto)
-        for _ in self._frames("领取鱼饵"):
+        frames = self._frames("领取鱼饵")
+        missing = 0
+        for navigation in self._home_frames(frames, "鱼饵"):
+            with navigation.entrance_attempt():
+                entry = read_entry(self.auto, BATTLE_ENTRY, "战斗", padding=(10, 10))
+                if not entry:
+                    missing += 1
+                    if missing < 3:
+                        continue
+                    self.fish_note = "鱼饵未能在大厅确认战斗入口"
+                    self.logger.warning(self.fish_note)
+                    return False
+                point = round(entry.x / self.auto.scale_x), round(entry.y / self.auto.scale_y)
+                if not self.auto.click_element_with_pos(point, action="verified_click", deadline=deadline):
+                    self.fish_note = "鱼饵未能点击战斗入口"
+                    return False
+                navigation.sent()
+                stage = "战斗"
+                break
+        else:
+            return False
+        for _ in frames:
             if receipt is not None:
                 # 领取完成后会出现“获得道具”。不能把回执交给通用返回流程。
                 if not receipt.sent:
@@ -743,13 +833,6 @@ class CollectSuppliesModule:
                     self.halt_queue = False
                     return True
                 continue
-            if stage == '主页':
-                with navigation.entrance_attempt():
-                    if self.auto.is_home() and self.auto.click_element(
-                            '战斗', 'text', include=False, crop=(1510 / 1920, 450 / 1080, 1650 / 1920, 530 / 1080),
-                            is_log=self.is_log, extract=[(39, 39, 56), 128]):
-                        stage = '战斗'
-                continue
             if self.auto.find_element('开拓任务', 'text', include=False, crop=title, is_log=self.is_log):
                 if _has_item_overlay(self.auto):
                     self.halt_queue = True
@@ -758,7 +841,7 @@ class CollectSuppliesModule:
                 if not self.auto.find_element("一键领取", "text", include=False, crop=button,
                                               extract=[(241, 240, 241), 128], is_log=False):
                     if self.auto.find_element("领取", "text", crop=button, is_log=False):
-                        self.report_detail = "开拓任务领取按钮不完整，未提交"
+                        self.fish_note = "开拓任务领取按钮不完整，未提交"
                         return False
                     return True
                 self.report_detail = "已点开拓任务领取，结果未确认，请勿重复领取"
@@ -772,20 +855,29 @@ class CollectSuppliesModule:
             with navigation.entrance_attempt():
                 if stage == '开拓目标':
                     continue
+                navigation.check_frame()
                 if self.auto.click_element('开拓目标', 'text', include=False,
-                                           crop=(1611 / 1920, 879 / 1080, 1716 / 1920, 919 / 1080), is_log=self.is_log):
+                                           crop=crop((1611, 879, 1716, 919)), is_log=self.is_log,
+                                           action="verified_click", deadline=deadline):
+                    navigation.sent()
                     stage = '开拓目标'
                     continue
                 if stage == '新星开拓':
                     continue
                 if self.auto.click_element('新星开拓', 'text', include=False,
-                                           crop=(0, 758 / 1080, 1, 828 / 1080), is_log=self.is_log):
+                                           crop=crop((0, 758, 1920, 828)), is_log=self.is_log,
+                                           action="verified_click", deadline=deadline):
+                    navigation.sent()
                     stage = '新星开拓'
                     continue
                 if stage == '战斗' and self.auto.click_element(
-                        '特别派遣', 'text', include=False, crop=(181 / 1920, 468 / 1080, 422 / 1920, 541 / 1080),
-                        is_log=self.is_log):
+                        ['特别派遣', '特別派遣'], 'text', include=False, crop=crop((181, 468, 422, 541)),
+                        is_log=self.is_log, action="verified_click", deadline=deadline):
+                    navigation.sent()
                     stage = '特别派遣'
+        if receipt is None and not self._lost_screen:
+            self.fish_note = f"鱼饵已点{stage}，未确认下一页"
+            self.logger.warning(self.fish_note)
         return False
 
     @raw_ocr()

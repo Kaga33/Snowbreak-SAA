@@ -15,6 +15,7 @@ from app.common.confirmation import (
     InputBusy,
     InputChanged,
     StaleInput,
+    raw_ocr,
     raw_text_required,
 )
 from app.common.window_status import CaptureError, WindowStatus, quiet_blank_active
@@ -123,8 +124,41 @@ class FrameTimer:
         return self.remaining < 0
 
 
+class StationFrames(Frames):
+    """弹窗后仍有可以匹配的主页图标，用于检验返回顺序。"""
+
+    icon = ((1649, 26), (1695, 67))
+
+    def __init__(self, *frames):
+        super().__init__(*frames)
+        self.logger = Mock()
+
+    def find_element(self, target, kind, **kwargs):
+        if kind == "image" and target.endswith("/home.png"):
+            return self.icon
+        return super().find_element(target, kind, **kwargs)
+
+    def verified_escape(self, deadline):
+        assert raw_text_required.get()
+        self.actions.append("esc")
+        return True
+
+    def back_to_home(self, *, route=None):
+        if route is None:
+            return super().back_to_home()
+        with raw_ocr():
+            for _ in range(12):
+                if self.take_screenshot() is None:
+                    raise CaptureError(WindowStatus.FAILED)
+                if self.is_home():
+                    return True
+                route.update(self, float("inf"))
+        return False
+
+
 class DailySuppliesTests(unittest.TestCase):
     HOME = ("主页",)
+    BATTLE = (*HOME, ("战斗", 1586, 493))
     OLD_HOME = (*HOME, "旧补给图标")
     STATION = (OLD_HOME, ("补给", "供应站"))
     REDEEM = (HOME, ("游戏性设置",), ("前往兑换",), ("礼品兑换",), ("礼品兑换", "确定"))
@@ -133,6 +167,9 @@ class DailySuppliesTests(unittest.TestCase):
     DIRECT = (*HOME, ("供应站", 188, 573))
     CARD = (("补给", 338, 70), (daily_pack.PACK, 365, 652), ("0", 360, 719))
     OFFER = ((daily_pack.PACK, 1030, 345), ("感知恢复剂", 960, 564), ("0", 1075, 771), ("购买", 1338, 771))
+    PC_DETAIL = ((daily_pack.PACK, 1282, 378), ("立即获得", 1239, 446), ("今日限购：1/1", 681, 764),
+                 ("+", 1135, 773), ("购买", 1342, 772))
+    PC_LIST = (*CARD, ("限时补给箱", 260, 135), ("日常补给箱", 502, 135))
     POPUP = (("获得道具", 958, 85), (task_receipt.CLOSE_TEXT, 960, 950))
 
     def setUp(self):
@@ -156,6 +193,7 @@ class DailySuppliesTests(unittest.TestCase):
         with patch.dict(sys.modules, stubs):
             supplies = runpy.run_path(str(SOURCE))
         self.module = supplies["CollectSuppliesModule"]
+        self.pack_return = supplies["PackReturn"]
         self.free = supplies["FreeSuppliesModule"]
         self.normalize = supplies["normalize_codes"]
         sleep = patch("time.sleep")
@@ -822,6 +860,66 @@ class DailySuppliesTests(unittest.TestCase):
             auto.frame = (other,)
             self.assertFalse(daily_pack.cooling_down(auto))
 
+    def test_pc_supply_page_requires_both_tabs_if_header_merged(self):
+        self.config.CheckBox_station_zero.value = True
+        header = ("补给箱", 352, 75)
+        title = self.CARD[1]
+        limited, daily = self.PC_LIST[-2:]
+        listing = (("供应立占/补给", 255, 68), header, limited, daily, title, self.CARD[-1])
+        auto = Frames(self.DIRECT, listing, self.OFFER, self.OFFER, self.POPUP, self.POPUP, self.POPUP, listing)
+        module = self.module(auto, self.log)
+        self.assertTrue(module.station_power(), module.station_note)
+        self.assertEqual(auto.verified, ["供应站", daily_pack.PACK, "购买", task_receipt.CLOSE_TEXT])
+        for incomplete in ((header, limited), (header, daily), (limited, daily), (header, daily, limited, limited),
+                           (header, limited, ("日常补给箱", 331, 136)), (("补给箱", 352, 48), limited, daily)):
+            auto = Frames(self.DIRECT, (*incomplete, title, self.CARD[-1]))
+            module = self.module(auto, self.log)
+            self.assertTrue(module.station_power())
+            self.assertEqual(auto.actions, ["供应站"])
+            self.assertIn("未确认补给页", module.station_note)
+
+    def test_pack_frame_size_and_focus_must_stay_stable_before_purchase(self):
+        self.config.CheckBox_station_zero.value = True
+        for change in ("size", "foreground", "cursor"):
+            with self.subTest(change=change):
+                auto = Frames(self.DIRECT, self.CARD, self.OFFER, self.OFFER)
+                auto.input_handler.navigation_context.return_value = (11, (42, 42))
+
+                def capture(auto=auto, change=change):
+                    if auto.count == 3:
+                        if change == "size":
+                            auto.scale_x = auto.scale_y = .5
+                        elif change == "foreground":
+                            auto.input_handler.navigation_context.return_value = (12, (42, 42))
+                        else:
+                            auto.input_handler.navigation_context.return_value = (11, (42, 41))
+                    return Frames.take_screenshot(auto)
+
+                auto.take_screenshot = capture
+                with self.assertRaises(ConfirmationInterrupted):
+                    self.module(auto, self.log).station_power()
+                self.assertEqual(auto.verified, ["供应站", daily_pack.PACK])
+
+    def test_uncertain_pack_delivery_neither_retries_nor_returns_home(self):
+        self.config.CheckBox_station_zero.value = True
+        auto = Frames(self.DIRECT, self.CARD, self.OFFER, self.OFFER)
+
+        def uncertain(name, *args, **kwargs):
+            sent = Frames.click_element(auto, name, *args, **kwargs)
+            if name == "购买":
+                raise DeliveryUncertain()
+            return sent
+
+        auto.click_element = uncertain
+        module = self.module(auto, self.log)
+        module.friends_power = Mock(return_value=True)
+        with self.assertRaises(DeliveryUncertain):
+            module.run()
+        self.assertTrue(module.halt_queue)
+        self.assertIn("可能已提交", module.report_detail)
+        self.assertNotIn("未购买", module.report_detail)
+        self.assertEqual(auto.actions, ["回主页", "回主页", "供应站", daily_pack.PACK, "购买"])
+
     @staticmethod
     def _pc_price_frame(labels, left, top, width, height, price_rows):
         auto = Frames(labels)
@@ -843,10 +941,28 @@ class DailySuppliesTests(unittest.TestCase):
         for digit, confidence, extra in (("0", 1, False), ("O", 1, False), ("0", .85, False),
                                          ("0", 1, True), ("9", 1, False)):
             auto = self._pc_price_frame(((daily_pack.PACK, 366, 654),), 383, 701, 25, 23,
-                                        [[("0", 1, 344, 77)], [(digit, confidence, 326, 102)]])
+                                        [[("0", 1, 344, 77)], [(digit, confidence, 245, 77)]])
             if extra:
                 auto.first_screenshot[705:720, 422:425] = 255
             self.assertEqual(daily_pack.zero_card(auto, []), digit == "0" and confidence == 1 and not extra)
+
+    def test_pc_title_uses_its_own_native_box_after_both_amount_reads(self):
+        auto = self._pc_price_frame(((daily_pack.PACK, 366, 654),), 383, 701, 25, 23,
+                                    [[("0", .98, 344, 77)], [("0", .98, 245, 77)]])
+        auto.read_text_from_crop = Mock(wraps=auto.read_text_from_crop)
+        self.assertTrue(daily_pack.zero_card(auto, []))
+        auto.read_text_from_crop.assert_called_once_with(crop=daily_pack.crop(daily_pack.CARD_TITLE), is_log=False)
+        self.assertFalse(daily_pack.zero_card(auto, [["O", .99, None]]))
+
+    def test_leading_digit_in_original_image_blocks_a_misread_zero_before_ocr(self):
+        card = self._pc_price_frame(((daily_pack.PACK, 366, 654),), 383, 701, 25, 23, [])
+        card.first_screenshot[701:723, 372:375] = 255
+        self.assertFalse(daily_pack.zero_card(card, []))
+        dialog = self._pc_price_frame(self.PC_DETAIL, 1226, 766, 19, 17, [])
+        dialog.first_screenshot[766:783, 1215:1218] = 255
+        offer, reason = daily_pack.read_offer(dialog)
+        self.assertIsNone(offer)
+        self.assertIn("金额区", reason)
 
     def test_pc_zero_offer_rejects_changed_price_limits_and_unknown_digits(self):
         for digit, limit, extra in (("0", "1/1", False), ("O", "1/1", False), ("0", "0/1", False),
@@ -854,12 +970,68 @@ class DailySuppliesTests(unittest.TestCase):
             labels = ((daily_pack.PACK, 1282, 378), ("立即获得", 1239, 446),
                       ("今日限购：" + limit, 681, 764), ("购买", 1342, 772))
             auto = self._pc_price_frame(labels, 1226, 766, 19, 17, [
-                [("0", 1, 66, 61)], [(digit, 1, 77, 88), ("购买", 1, 184, 85)]])
+                [("0", 1, 132, 122)], [(digit, 1, 154, 147), ("购买", 1, 368, 141)]])
             if extra:
                 auto.first_screenshot[770:778, 1261:1264] = 255
             offer, reason = daily_pack.read_offer(auto)
             self.assertEqual(offer is not None, digit == "0" and limit == "1/1" and not extra, reason)
             self.assertFalse(auto.actions)
+
+    def test_pc_cart_plus_is_allowed_only_inside_cart_and_cannot_replace_zero(self):
+        zero = [("0", .97, 132, 122)]
+        combined = [("0", .97, 154, 147), ("购买", 1, 368, 141)]
+        title, grant, limit, cart, buy = self.PC_DETAIL
+        for mark, price, valid in (
+            (cart, zero, True), (("+", 1180, 773), zero, False), (("+", 1142, 773), zero, False),
+            (("+", 1135, 760), zero, False), (("0", 1135, 773), zero, False), (("+0", 1135, 773), zero, False),
+            (cart, [], False), (cart, [("0", .89, 132, 122)], False), (cart, [("O", .99, 132, 122)], False),
+            (cart, [("60", 1, 132, 122)], False), (cart, zero + [("0", 1, 160, 122)], False),
+        ):
+            with self.subTest(mark=mark, price=price):
+                labels = title, grant, limit, mark, buy
+                auto = self._pc_price_frame(labels, 1226, 766, 19, 17, [price, combined])
+                offer, reason = daily_pack.read_offer(auto)
+                self.assertEqual(offer is not None, valid, reason)
+        for extra in (cart, ("购买", 1350, 773), ("60", 1235, 774), ("0", 1235, 774)):
+            auto = self._pc_price_frame((*self.PC_DETAIL, extra), 1226, 766, 19, 17, [zero, combined])
+            self.assertIsNone(daily_pack.read_offer(auto)[0])
+
+    def test_pc_cart_in_dialog_only_still_checks_original_payment_row(self):
+        for extra in ((), (("60", 1225, 773),), (("+", 1169, 773),), (("购买", 1342, 772),)):
+            auto = self._pc_price_frame(self.PC_DETAIL, 1226, 766, 19, 17, [
+                [("0", 1, 132, 122)], [("0", 1, 154, 147), ("购买", 1, 368, 141)]])
+            dialog = auto.read_text_from_crop(crop=daily_pack.crop(daily_pack.DIALOG))
+            auto.frame = self.PC_DETAIL[2], self.PC_DETAIL[-1], *extra
+            payment = auto.read_text_from_crop(crop=daily_pack.crop(daily_pack.PAYMENT))
+            auto.read_text_from_crop = Mock(side_effect=[dialog, payment])
+            offer, reason = daily_pack.read_offer(auto)
+            self.assertEqual(offer is not None, not extra, reason)
+
+    def test_pc_detail_distinguishes_price_and_button_failures_without_logging_ocr(self):
+        zero = [("0", .98, 132, 122)]
+        buy = ("购买", .99, 368, 141)
+        for rows, expected in (([[]], "独立价签"), ([[("0", .8999, 132, 122)]], "独立价签"),
+                               ([zero, [buy]], "完整按钮"),
+                               ([zero, [("0", .8999, 154, 147), buy]], "按钮上的零价"),
+                               ([zero, [("60", 1, 154, 147), buy]], "按钮上的零价")):
+            auto = self._pc_price_frame(self.PC_DETAIL, 1226, 766, 19, 17, rows)
+            offer, reason = daily_pack.read_offer(auto)
+            self.assertIsNone(offer)
+            self.assertIn(expected, reason)
+            self.assertNotIn("60", reason)
+            self.assertFalse(auto.actions)
+
+    def test_pc_limit_misread_as_zero_cannot_use_old_payment_layout(self):
+        self.config.CheckBox_station_zero.value = True
+        title, grant, _, _, buy = self.PC_DETAIL
+        for header in ((title, grant), (title,), (self.OFFER[0], grant)):
+            with self.subTest(header=header):
+                wrong = (*header, ("0", 681, 764), buy)
+                auto = Frames(self.DIRECT, self.CARD, wrong, wrong)
+                task = self.module(auto, self.log)
+                self.assertFalse(task.station_power())
+                self.assertIn("未购买", task.station_note)
+                self.assertEqual(auto.actions, ["供应站", daily_pack.PACK])
 
     def test_zero_pack_rejects_conflicting_cards_before_opening_details(self):
         self.config.CheckBox_station_zero.value = True
@@ -904,6 +1076,60 @@ class DailySuppliesTests(unittest.TestCase):
             self.assertTrue(module.halt_queue)
             self.assertEqual(auto.actions, ["回主页", "回主页", "供应站", daily_pack.PACK, "购买"])
 
+    def test_unsubmitted_pc_pack_returns_by_layer_only_after_two_fresh_frames(self):
+        self.config.CheckBox_station_zero.value = True
+        detail, listing = self.PC_DETAIL, self.PC_LIST
+        for tail, actions, halt in (
+            ((detail, detail, detail, listing, listing, listing, self.HOME), ["esc", (1672, 46)], False),
+            ((listing, listing, self.HOME), [(1672, 46)], False),
+            ((detail, (), listing, self.HOME), [], False),
+            ((detail, detail), ["esc"], True),
+            ((listing, listing), [(1672, 46)], True),
+            ((self.POPUP,), [], True), (((*detail, ("确认支付", 976, 611)),), [], True),
+            (((*listing, ("购买", 1342, 772)),), [], True), ((listing[:-1],), [], True),
+            ((self.CARD,), [], True), (((),), [], True),
+        ):
+            with self.subTest(tail=tail):
+                auto = StationFrames(self.DIRECT, self.CARD, detail, *tail)
+                task = self.module(auto, self.log)
+                task.friends_power = Mock(return_value=True)
+                self.assertFalse(task.run())
+                self.assertEqual(task.halt_queue, halt)
+                self.assertIn("未购买", task.report_detail)
+                self.assertEqual(auto.actions, ["回主页", "回主页", "供应站", daily_pack.PACK, *actions])
+                self.assertEqual(auto.verified, ["供应站", daily_pack.PACK, *[a for a in actions if a != "esc"]])
+
+    def test_pack_return_aborts_on_missing_frame_movement_or_deadline(self):
+        auto = StationFrames(self.PC_DETAIL, None)
+        with self.assertRaises(CaptureError):
+            auto.back_to_home(route=self.pack_return())
+        self.assertFalse(auto.actions)
+        with raw_ocr():
+            for scene in (self.PC_DETAIL, self.PC_LIST):
+                auto = StationFrames(scene)
+                route = self.pack_return()
+                auto.take_screenshot()
+                route.update(auto, float("inf"))
+                route.update(auto, 0)
+                route.update(auto, float("inf"))
+                auto._input_at_capture += 1
+                with self.assertRaises(InputChanged):
+                    route.update(auto, float("inf"))
+                self.assertFalse(auto.actions)
+            auto = StationFrames(self.PC_LIST)
+            auto.icon = ((1510, 26), (1550, 67))
+            self.assertFalse(auto.back_to_home(route=self.pack_return()))
+            self.assertFalse(auto.actions)
+
+    def test_pack_return_rechecks_stop_before_escape_and_home(self):
+        for scene in (self.PC_DETAIL, self.PC_LIST):
+            auto = StationFrames(scene)
+            auto.check_running.side_effect = InterruptedError()
+            with self.assertRaises(InterruptedError):
+                auto.back_to_home(route=self.pack_return())
+            self.assertEqual(auto.count, 2)
+            self.assertFalse(auto.actions)
+
     def test_custom_mail_and_pack_keep_separate_receipts_and_summary(self):
         self.config.CheckBox_mail.value = self.config.CheckBox_station_zero.value = True
         for confirmed in (True, False):
@@ -937,29 +1163,58 @@ class DailySuppliesTests(unittest.TestCase):
         auto = Frames(self.HOME, ("好友", "一键收赠"), ("感知",))
         self.assertTrue(self.module(auto, self.log).friends_power())
         self.assertEqual(auto.actions, [(330, 486), "一键收赠"])
-        auto = Frames(("主页", "战斗"), ("特别派遣",), ("新星开拓",), ("开拓目标",), ("开拓任务", "一键领取"),
+        auto = Frames(self.BATTLE, ("特别派遣",), ("新星开拓",), ("开拓目标",), ("开拓任务", "一键领取"),
                       self.POPUP, self.POPUP, ("开拓任务",))
         self.assertTrue(self.module(auto, self.log).receive_fish_bait())
-        self.assertEqual(auto.actions, ["战斗", "特别派遣", "新星开拓", "开拓目标", "一键领取", task_receipt.CLOSE_TEXT])
+        self.assertEqual(auto.actions, [(1586, 493), "特别派遣", "新星开拓", "开拓目标", "一键领取", task_receipt.CLOSE_TEXT])
+        self.assertEqual(auto.verified, auto.actions)
 
     def test_fishing_no_duplicate_or_generic_back_when_receipt_unconfirmed(self):
         claim = ("开拓任务", "一键领取")
         for suffix in ((claim,), (self.POPUP,), (self.POPUP, self.POPUP, claim),
                        (self.POPUP, self.POPUP, ("其他",)), (None,)):
             with self.subTest(suffix=suffix):
-                auto = Frames(("主页", "战斗"), claim, *suffix)
+                auto = Frames(self.BATTLE, claim, *suffix)
                 task = self.module(auto, self.log)
                 self.assertFalse(task.receive_fish_bait())
                 self.assertTrue(task.halt_queue)
                 self.assertEqual(auto.actions.count("一键领取"), 1)
                 self.assertLessEqual(auto.actions.count(task_receipt.CLOSE_TEXT), 1)
         for overlay in (("键领取",), self.POPUP):
-            auto = Frames(("主页", "战斗"), ("开拓任务", *overlay))
+            auto = Frames(self.BATTLE, ("开拓任务", *overlay))
             self.assertFalse(self.module(auto, self.log).receive_fish_bait())
-            self.assertEqual(auto.actions, ["战斗"])
-        auto = Frames(("主页", "战斗"), ("开拓任务",))
+            self.assertEqual(auto.actions, [(1586, 493)])
+        auto = Frames(self.BATTLE, ("开拓任务",))
         self.assertTrue(self.module(auto, self.log).receive_fish_bait())
-        self.assertEqual(auto.actions, ["战斗"])
+        self.assertEqual(auto.actions, [(1586, 493)])
+
+    def test_fishing_requires_visible_lobby_and_unique_battle_entry(self):
+        for scene in (None, (), (self.BATTLE[1],), ("主页", ("战斗准备", 1586, 493)),
+                      (*self.BATTLE, ("战斗", 1600, 503)), (*self.BATTLE, ("购买", 1600, 503))):
+            with self.subTest(scene=scene):
+                auto = Frames(scene)
+                task = self.module(auto, self.log)
+                self.assertFalse(task.receive_fish_bait())
+                self.assertFalse(auto.actions)
+                self.assertLessEqual(auto.count, 6)
+                self.assertEqual(task.halt_queue, not scene or "主页" not in scene)
+        auto = Frames(self.BATTLE)
+        auto.click_element_with_pos = Mock(side_effect=DeliveryUncertain())
+        with self.assertRaises(DeliveryUncertain):
+            self.module(auto, self.log).receive_fish_bait()
+        auto.click_element_with_pos.assert_called_once()
+
+    def test_fishing_timeout_and_station_failure_both_survive_in_report(self):
+        self.config.CheckBox_fish_bait.value = self.config.CheckBox_station_zero.value = True
+        auto = StationFrames(*([self.BATTLE] * 30), self.DIRECT, self.CARD, self.PC_DETAIL, self.PC_LIST)
+        task = self.module(auto, self.log)
+        task.friends_power = Mock(return_value=True)
+        self.assertFalse(task.run())
+        self.assertTrue(task.halt_queue)
+        self.assertIn("鱼饵已点战斗", task.report_detail)
+        self.assertIn("未购买", task.report_detail)
+        self.assertEqual(auto.actions.count((1586, 493)), 1)
+        self.assertEqual(auto.actions.count((1672, 46)), 1)
 
     def test_pc_piece_capacity_and_named_receipt_are_distinct(self):
         base = ("主页", "基地")
@@ -1066,10 +1321,10 @@ class DailySuppliesTests(unittest.TestCase):
         self.assertFalse(self.module(auto, self.log).receive_dormitory())
         self.assertEqual(auto.actions, ["基地", "一键收取", "退出"])
         self.assertEqual(auto.count, 30)
-        auto = Frames(("主页", "战斗"), ("开拓目标",))
+        auto = Frames(self.BATTLE, ("开拓目标",))
         self.assertFalse(self.module(auto, self.log).receive_fish_bait())
         self.assertEqual(auto.count, 30)
-        self.assertEqual(auto.actions, ["战斗", "开拓目标"])
+        self.assertEqual(auto.actions, [(1586, 493), "开拓目标"])
         self.assertIn("超时", str(self.log.error.call_args))
 
     def test_free_mode_ignores_all_saved_extras_and_only_visits_two_entries(self):

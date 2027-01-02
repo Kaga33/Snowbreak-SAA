@@ -225,7 +225,7 @@ class Panorama(QWidget):
         self.mode_group.button(0).setToolTip("按自己的清单执行")
         self.mode_group.button(1).setToolTip("仅检查好友体力、免费物资及日常和定期奖励")
         self.trigger = RunButton(self)
-        self.set_state("按清单顺序执行，跳过活动与凭证")
+        self.set_state("按清单顺序执行，任务奖励仅领日常和定期")
 
     def set_state(self, text):
         self.state.setText(text)

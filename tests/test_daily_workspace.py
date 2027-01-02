@@ -11,10 +11,10 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QCoreApplication, QEvent, Qt
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt
 from PyQt5.QtGui import QFontMetrics
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QLineEdit
+from PyQt5.QtWidgets import QApplication, QLabel, QLineEdit
 
 from app.common.config import config
 from app.common.operatives import (
@@ -309,6 +309,65 @@ class DailyWorkspace(unittest.TestCase):
                 self.assertEqual(reopened.picker.codes, ("辉夜", "夜天光", "朝翼"))
                 self.assertTrue(reopened.include.isChecked())
                 self.assertEqual(PersonModule(None, self.log).character_list, list(reopened.picker.codes))
+
+    def test_event_logistics_requires_explicit_selection_and_survives_reload(self):
+        page = self.page()
+        page.set_current_index(3)
+        self.assertEqual(page.TitleLabel_setting.text(), "体力消耗")
+        mode = page.ComboBox_power_usage
+        self.assertEqual([mode.itemText(i) for i in range(mode.count())],
+                         ["不消耗体力", "常规后勤刷取", "活动后勤刷取"])
+        with TemporaryDirectory() as tmp, patch.object(config, "file", Path(tmp) / "settings.json"):
+            self.save.side_effect = lambda: type(config).save(config)
+            mode.setCurrentIndex(2)
+            self.assertFalse(page.include.isChecked())
+            self.assertFalse(config.CheckBox_is_use_power.value)
+            page.include.click()
+            raw = json.loads(config.file.read_text("utf8"))
+            self.assertEqual(raw["home_interface_power"]["ComboBox_power_usage"], "event_logistics")
+            config.ComboBox_power_usage.value = -1
+            config.load(config.file)
+            reopened = self.page()
+            self.assertTrue(reopened.include.isChecked())
+            self.assertEqual(reopened.ComboBox_power_usage.currentIndex(), 2)
+            self.assertIn("活动后勤", reopened.rows[3].detail)
+            self.assertEqual(home.daily_queue({"CheckBox_use_power_4"}, self.log), [("体力消耗", home.UsePowerModule)])
+            reopened.ComboBox_power_usage.setCurrentIndex(1)
+            self.assertIn("常规后勤", reopened.rows[3].detail)
+            self.assertEqual(json.loads(config.file.read_text("utf8"))["home_interface_power"]["ComboBox_power_usage"], 1)
+            self.save.side_effect = PermissionError
+            with patch.object(home.InfoBar, "error"):
+                reopened.ComboBox_power_usage.setCurrentIndex(2)
+            self.assertEqual(config.ComboBox_power_usage.value, 1)
+            self.assertEqual(reopened.ComboBox_power_usage.currentIndex(), 1)
+
+    def test_logistics_controls_and_notices_fit_the_scroll_body_at_high_zoom(self):
+        page = self.page()
+        page.CheckBox_use_power_4.click()
+        page.ComboBox_power_usage.setCurrentIndex(2)
+        page.CheckBox_is_use_power.click()
+        area = page.pages.currentWidget()
+        labels = area.findChildren(QLabel)
+        instructions = "".join(label.text() for label in labels)
+        for name in ("浴火之战", "炼心之战", "最大次数", "申请进度", "可领取时自动点击", "小队"):
+            self.assertIn(name, instructions)
+        for width, height in ((567, 286), (704, 401), (783, 569), (1117, 751)):
+            with self.subTest(width=width, height=height):
+                page.resize(width, height)
+                QTest.qWait(16)
+                viewport = page.workspace_scroll.viewport()
+                for control in (page.ComboBox_power_usage, page.CheckBox_is_use_power, page.ComboBox_power_day):
+                    self.assertTrue(control.isVisible())
+                    self.assertLess(control.geometry().right(), area.viewport().width())
+                    self.assertLess(control.geometry().bottom(), area.widget().height())
+                    page.workspace_scroll.ensureWidgetVisible(control, 0, 0)
+                    bounds = QRect(control.mapTo(viewport, QPoint(0, 0)), control.size())
+                    self.assertTrue(viewport.rect().contains(bounds))
+                for item in labels:
+                    if item.wordWrap():
+                        self.assertGreaterEqual(item.height(), item.heightForWidth(item.width()))
+                self.assertLess(page.banner.mode_switch.geometry().right(), page.PushButton_start.x())
+                self.assertLess(page.agreement.geometry().right(), page.width())
 
     def test_bulk_tasks_and_shop_sections_remain_independent(self):
         page = self.page()

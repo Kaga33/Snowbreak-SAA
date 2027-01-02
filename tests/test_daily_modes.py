@@ -126,6 +126,7 @@ class DailyModes(unittest.TestCase):
     def test_pure_plan_stays_fixed_across_saved_config_and_start(self):
         for key, _, _ in home.DAILY_TASKS:
             getattr(config, key).value = True
+        config.ComboBox_power_usage.value = 2
         config.CheckBox_open_game_directly.value = True
         config.CheckBox_buy_3.value = True
         config.ComboBox_after_use.value = 1
@@ -145,6 +146,7 @@ class DailyModes(unittest.TestCase):
             config.load(target)
             reopened = self.page()
             self.assertTrue(reopened.collect_only)
+            self.assertEqual(reopened.ComboBox_power_usage.currentText(), "活动后勤刷取")
             with patch.object(reopened, "start_daily") as start:
                 reopened.PushButton_start.click()
             tasks = start.call_args.args[0]
@@ -748,7 +750,7 @@ class DailyModes(unittest.TestCase):
         day = config.ComboBox_power_day
         self.stack.callback(setattr, day, "value", day.value)
         day.value = 0
-        worker = self.worker([("常规后勤", home.UsePowerModule)])
+        worker = self.worker([("体力消耗", home.UsePowerModule)])
 
         def medicine(instance):
             instance._medicine_clicked = True
@@ -768,6 +770,23 @@ class DailyModes(unittest.TestCase):
         self.assertIn("速战完成 1/2 人", worker.report.rows[0].detail)
         self.assertIn("画面为空", worker.report.reason)
         worker.auto.back_to_home.assert_called_once()
+
+    def test_logistics_pending_claim_skips_generic_recovery_and_stops_queue(self):
+        later = Mock()
+        worker = self.worker([("体力消耗", home.UsePowerModule), ("角色碎片", later)])
+
+        def pending(instance):
+            instance.halt_queue = True
+            instance.report_detail = "已点领取，申请结果未确认"
+            return False
+
+        with patch.object(home.UsePowerModule, "run", pending):
+            worker.run()
+        worker.auto.back_to_home.assert_not_called()
+        later.assert_not_called()
+        self.assertEqual(worker.outcome, "failed")
+        self.assertEqual([r.state for r in worker.report.rows], ["未完成", "未执行"])
+        self.assertIn("申请结果未确认", worker.report.rows[0].detail)
 
     def test_home_timeout_stays_distinct_from_a_capture_error(self):
         worker = self.worker([("领取物资", home.CollectSuppliesModule)])

@@ -16,8 +16,10 @@ from app.common.image_utils import ImageUtils
 from app.common.screen_labels import crop, screen_labels
 from app.common.window_status import CaptureError, WindowStatus, quiet_blank
 from app.modules.automation.timer import Timer
+from app.modules.enter_game.calendar_popup import read_calendar
 
 LOGIN_SECONDS = 180
+CALENDAR_WAIT_SECONDS = 10
 START_AREA = (700, 828, 1220, 1044)
 START_LABELS = ("开始游戏", "点击开始游戏")
 LOGIN_DIALOG = crop((510, 265, 1410, 828))
@@ -191,8 +193,12 @@ class EnterGameModule:
         foreground_seen = False
         clicked_at = None
         item_sent = notice_sent = icon_sent = False
+        calendar_visible = calendar_sent = False
+        calendar_pair = None
         self._progress("正在确认登录页和游戏大厅")
         while not timeout.reached():
+            # 空帧、其他弹窗或一次漏读都会打断日历的连续确认，不能重置已发出的 Esc。
+            last_calendar, calendar_pair = calendar_pair, None
             self.report_detail = "点击开始游戏后截图失败，请检查游戏窗口" if started else "登录截图失败，请检查游戏窗口"
             try:
                 with quiet_blank():
@@ -236,7 +242,33 @@ class EnterGameModule:
                 continue
 
             self.report_detail = "未确认游戏主页，请检查登录界面"
-            if self.auto.find_element("获得道具", "text", crop=ITEM_TITLE, include=False):
+            calendar_visible, signature = read_calendar(self.auto)
+            item = self.auto.find_element("获得道具", "text", crop=ITEM_TITLE, include=False)
+            notice = not item and self.auto.find_element(
+                ["公告", "游戏公告", "更新公告", "活动公告", "系统公告"], "text", crop=NOTICE_TITLE, include=False)
+            if calendar_visible:
+                previous = start_check = None
+                if not calendar_sent:
+                    self._progress("正在核对活动日历")
+                    self.report_detail = "活动日历核对中断，未按返回键"
+                    if signature and not (item or notice or self.auto.find_element(
+                            BLOCKED, "text", crop=LOGIN_DIALOG, is_log=False)):
+                        if time.monotonic() >= deadline:
+                            break
+                        if last_calendar and last_calendar[0] == signature:
+                            last_calendar[1].check_frame()
+                            self.report_detail = "活动日历返回中断，请核对当前画面"
+                            if not self.auto.verified_escape(deadline):
+                                break
+                            calendar_sent = True
+                            deadline = min(deadline, time.monotonic() + CALENDAR_WAIT_SECONDS)
+                            self._progress("已在活动日历按一次 Esc，等待大厅")
+                        else:
+                            focus.check_frame()
+                            calendar_pair = signature, focus
+                time.sleep(.3)
+                continue
+            if item:
                 # 关闭后要等标题消失，再从新截图确认主页。相同提示卡住时不连点。
                 self._progress("已点击开始游戏，等待道具提示关闭" if started else "等待登录道具提示关闭")
                 if not item_sent:
@@ -247,8 +279,7 @@ class EnterGameModule:
                 time.sleep(.3)
                 continue
             # 公告可能先于“开始游戏”出现，也可能遮住它。未确认关闭前不操作底下的页面。
-            if self.auto.find_element(["公告", "游戏公告", "更新公告", "活动公告", "系统公告"], "text",
-                                      crop=NOTICE_TITLE, include=False):
+            if notice:
                 self._progress("已点击开始游戏，等待公告关闭" if started else "等待登录公告关闭")
                 if not notice_sent and not icon_sent:
                     focus.check_frame()
@@ -267,6 +298,11 @@ class EnterGameModule:
                 self.report_detail = "已确认游戏主页"
                 self._progress("已进入游戏")
                 return True
+            if calendar_sent:
+                # 关闭动画可能短暂丢失表头，不能回到开始按钮或通用关闭图标的分支。
+                self._progress("已在活动日历按一次 Esc，等待大厅")
+                time.sleep(.3)
+                continue
 
             button = _start_button(self.auto)
             if time.monotonic() >= deadline:
@@ -320,6 +356,11 @@ class EnterGameModule:
             self.report_detail = stage + "登录等待画面恢复超时，请检查游戏窗口"
             self.logger.error(self.report_detail)
             raise CaptureError(WindowStatus.BLANK)
-        self.report_detail = (stage or "未点击开始游戏，") + "等待游戏主页超时，请检查登录和弹窗"
+        if calendar_sent:
+            self.report_detail = "活动日历已按一次 Esc，等待游戏主页超时，请手动检查"
+        elif calendar_visible:
+            self.report_detail = "未能连续确认活动日历，未按返回键，请手动检查"
+        else:
+            self.report_detail = (stage or "未点击开始游戏，") + "等待游戏主页超时，请检查登录和弹窗"
         self.logger.error(self.report_detail)
         return False

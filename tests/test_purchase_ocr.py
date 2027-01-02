@@ -18,6 +18,7 @@ from app.modules.enter_game.enter_game import EnterGameModule
 from app.modules.get_reward import task_receipt
 from app.modules.ocr.ocr import OCR
 from app.modules.shopping.shopping import ShoppingModule
+from app.modules.use_power.abyss import EVENT, REGULAR
 from app.modules.use_power.use_power import UsePowerModule
 from app.view.home import StartThread
 
@@ -314,7 +315,7 @@ class PurchaseOcrTests(unittest.TestCase):
             rest.append((name, later))
         auto.input_handler.navigation_context = Mock(return_value=(auto.hwnd, (100, 100)))
         worker = StartThread([("自动登录", EnterGameModule), ("领取物资", CollectSuppliesModule),
-                              ("商店购买", ShoppingModule), ("常规后勤", UsePowerModule), *rest])
+                              ("商店购买", ShoppingModule), ("体力消耗", UsePowerModule), *rest])
         worker.auto, worker.logger = auto, auto.logger
         worker.init_auto = Mock(return_value=True)
         worker.run()
@@ -337,6 +338,25 @@ class PurchaseOcrTests(unittest.TestCase):
             self.assertLess(abs(y / 2 - cy), 22)
         self.assertEqual([c.args for c in auto.press_key.call_args_list], [("esc",), ("esc",)])
         self.assertEqual(auto.mouse_scroll.call_count, 1)
+
+    def test_fishing_enters_only_from_visible_home_despite_low_contrast_battle(self):
+        auto = self.auto
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                auto.move_click.reset_mock()
+                home = frame(scale, ("基地", 1630, 711), ("任务", 1490, 350), ("战斗", 1586, 493))
+                lobby = home[0].copy()
+                region = lobby[450 * scale:530 * scale, 1510 * scale:1650 * scale]
+                region[:] = cv2.convertScaleAbs(region, alpha=-.28, beta=257)
+                self.assertEqual(ImageUtils.extract_letters(region, (39, 39, 56), 128).min(), 255)
+                auto.screenshot.screenshot.side_effect = [
+                    frame(scale, ("战斗", 1586, 493)), (lobby, *home[1:]),
+                    frame(scale, ("特别派遣", 301, 503)), frame(scale, ("新星开拓", 760, 794)),
+                    frame(scale, ("开拓目标", 1663, 897)), frame(scale, ("开拓任务", 92, 130)),
+                ]
+                task = CollectSuppliesModule(auto, auto.logger)
+                self.assertTrue(task.receive_fish_bait(), task.report_detail)
+                self.assert_verified_clicks(scale, [(1586, 493), (301, 503), (760, 794), (1663, 897)])
 
     def test_pc_logistics_from_low_contrast_battle_to_lower_row_at_both_scales(self):
         auto = self.auto
@@ -376,6 +396,55 @@ class PurchaseOcrTests(unittest.TestCase):
                     self.assertLess(abs(x / scale - center[0]), 55)
                     self.assertLess(abs(y / scale - center[1]), 22)
                 self.assertFalse(raw_text_required.get())
+
+    def test_logistics_with_raw_progress_receipt_and_verified_input(self):
+        auto = self.auto
+        clock = self.stack.enter_context(patch.object(task_receipt, "time"))
+        clock.monotonic.side_effect = count(1, 2)
+        replacements = automation.ocr.replacements["direct"]
+        replacements.update({"20/100": "100/100", "未完成": "领取", "领取": "购买",
+                             EVENT: REGULAR, "1": "9"})
+        for stage, width, height in ((REGULAR, 1920, 1080), (EVENT, 1280, 720), (EVENT, 3840, 2160)):
+            with self.subTest(stage=stage, height=height), patch(
+                    "app.common.image_utils.win32gui.GetClientRect", return_value=(0, 0, width, height)):
+                scale = height / 1080
+
+                def screen(*labels, width=width, height=height):
+                    image = cv2.resize(frame(2, *labels)[0], (width, height), interpolation=cv2.INTER_AREA)
+                    return image, 1920 / width, 1080 / height, (0, 0, width, height)
+
+                auto.move_click.reset_mock()
+                tab = ("常规行动", 412, 1024)
+                card = screen(tab, ("后勤获取", 960, 740), (REGULAR, 959, 820),
+                              ("活动后勤获取", 1418, 740), (EVENT, 1420, 820))
+                heading = (stage, 132, 209)
+                level = screen(heading, ("噩梦", 475, 495), ("深渊", 891, 607))
+                entry = screen(("深渊 " + stage, 1520, 127), ("速战", 1488, 1013),
+                               ("选择小队", 85, 1016), ("申请进度 20/100", 418, 1009),
+                               ("未完成", 914, 1014), ("准备作战", 1745, 1009))
+                dialog = screen(("快速作战", 960, 265), ("1", 906, 717), ("-40", 993, 374),
+                                ("最大", 1282, 717), ("开始作战", 960, 834))
+                ready = screen(heading, ("选择小队", 125, 980), ("申请进度 100/100", 460, 974),
+                               ("领取", 953, 977))
+                done = screen(heading, ("选择小队", 125, 980), ("申请进度 0/100", 460, 974),
+                              ("未完成", 953, 977))
+                popup = screen(("获得道具", 958, 85), (task_receipt.CLOSE_TEXT, 960, 950))
+                board = level if stage == REGULAR else entry
+                auto.screenshot.screenshot.side_effect = [
+                    screen(tab), card, card, board, board, entry, dialog, dialog, screen(("完成", 960, 995)),
+                    ready, ready, popup, popup, popup, done, done,
+                ]
+                module = UsePowerModule(auto, auto.logger)
+                module.stage = stage
+                self.assertTrue(module.by_routine_logistics(), module.report_detail)
+                self.assertEqual(module._claims, 1)
+                self.assertEqual(module._quick_cost, 40)
+                expected = [(959, 820), (891, 607)] if stage == REGULAR else [(1420, 820)]
+                expected.extend([(1488, 1013), (1282, 717), (960, 834), (960, 995), (953, 977), (960, 950)])
+                self.assert_verified_clicks(scale, expected)
+                claim = auto.move_click.call_args_list[-2].args
+                self.assertLess(abs(claim[0] / scale - 953), 7)
+                self.assertLess(abs(claim[1] / scale - 977), 7)
 
     def test_local_ocr_only_accepts_explicit_free_supply_without_replacement(self):
         auto = self.auto

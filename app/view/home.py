@@ -63,7 +63,7 @@ DAILY_TASKS = (
     ("CheckBox_entry_1", "自动登录", EnterGameModule),
     ("CheckBox_stamina_2", "领取物资", CollectSuppliesModule),
     ("CheckBox_shop_3", "商店购买", ShoppingModule),
-    ("CheckBox_use_power_4", "常规后勤", UsePowerModule),
+    ("CheckBox_use_power_4", "体力消耗", UsePowerModule),
     ("CheckBox_person_5", "角色碎片", PersonModule),
     ("CheckBox_chasm_6", "精神拟境", ChasmModule),
     ("CheckBox_reward_7", "任务奖励", GetRewardModule),
@@ -160,8 +160,10 @@ class StartThread(QThread, BaseTask):
                     return
                 state = "已完成" if result is True else "未完成" if result is False else "已跳过"
                 self.report.record(name, state, getattr(current, "report_detail", ""))
-                halt = isinstance(current, (CollectSuppliesModule, ChasmModule, ShoppingModule)) and current.halt_queue
-                if result is False and isinstance(current, (CollectSuppliesModule, ChasmModule)) and current.report_detail:
+                halt = (isinstance(current, (CollectSuppliesModule, ChasmModule, ShoppingModule, UsePowerModule))
+                        and current.halt_queue)
+                if (result is False and isinstance(current, (CollectSuppliesModule, ChasmModule, UsePowerModule))
+                        and current.report_detail):
                     self.logger.warning("%s：%s", name, current.report_detail)
                 current = None
                 self.progress.emit(name, state)
@@ -497,22 +499,23 @@ class Home(QFrame, Ui_home, BaseInterface):
             self.rows[0].show_summary(f"{channel} · {text}")
 
     def _refresh_power_controls(self):
-        enabled = self.ComboBox_power_usage.currentIndex() == 1
+        enabled = self.ComboBox_power_usage.currentIndex() in (1, 2)
         self.CheckBox_is_use_power.setEnabled(enabled)
         medicine = enabled and self.CheckBox_is_use_power.isChecked()
         self.ComboBox_power_day.setEnabled(medicine)
         reason = power_skip_reason()
-        self.power_status.setText("请先选择体力药的到期期限，否则会跳过常规后勤。" if medicine and reason
+        self.power_status.setText("请先选择体力药到期时间，否则将跳过体力消耗。" if medicine and reason
                                   else "当前设置不会消耗体力或体力药。")
         self.power_status.setVisible(bool(reason) and (medicine or self.CheckBox_use_power_4.isChecked()))
         if not enabled:
             self.rows[3].show_summary("不消耗体力 · 将跳过", True, "将跳过")
         elif reason:
             self.rows[3].show_summary("请设置体力药期限", True)
-        elif medicine:
-            self.rows[3].show_summary(f"使用 {self.ComboBox_power_day.currentText()}到期的体力药", short_detail="使用体力药")
         else:
-            self.rows[3].show_summary("仅用现有体力")
+            route = self.ComboBox_power_usage.currentText().removesuffix("刷取")
+            detail = f"用 {self.ComboBox_power_day.currentText()}到期药" if medicine else "仅用现有感知"
+            compact = route.removesuffix("后勤") + "·用药" if medicine else route
+            self.rows[3].show_summary(f"{route} · {detail}", short_detail=compact)
 
     def refresh_schedule(self):
         active = ChasmModule.is_in_time_range()
@@ -565,7 +568,7 @@ class Home(QFrame, Ui_home, BaseInterface):
         elif pending:
             self.banner.set_state(f"清单中有 {pending} 项需检查，请查看左侧提示")
         else:
-            self.banner.set_state("按清单顺序执行，跳过活动与凭证")
+            self.banner.set_state("按清单顺序执行，任务奖励仅领日常和定期")
 
     def _sync_task_header(self):
         count = sum(task.check.isChecked() for task in self.rows)

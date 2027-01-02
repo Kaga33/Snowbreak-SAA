@@ -303,18 +303,20 @@ class Ui_home:
 
     def _power(self):
         page, layout = form_page()
-        mode = self._combo("ComboBox_power_usage", ["不消耗体力", "常规后勤"], "不消耗体力")
-        mode.setAccessibleName("体力用途")
+        mode = self._combo("ComboBox_power_usage", ["不消耗体力", "常规后勤刷取", "活动后勤刷取"], "不消耗体力")
+        mode.setAccessibleName("刷取方式")
         mode.setMinimumWidth(160)
-        layout.addLayout(row(label("体力用途", "strong"), None, mode))
-        layout.addWidget(label("只有选择「常规后勤」并加入清单，才会消耗体力。活动关卡已停用。",
+        layout.addLayout(row(label("刷取方式", "strong"), None, mode))
+        layout.addWidget(label("常规后勤刷取「浴火之战 · 深渊」，活动后勤刷取「炼心之战」。", "note", wrap=True))
+        layout.addWidget(label("选择后勤并加入清单后，按最大次数速战，可能用完感知。", "warning", wrap=True))
+        layout.addWidget(label("请先在游戏中选好小队。两种后勤都会核对申请进度和领取按钮，确认可领取时自动点击，不会更换小队。",
                                "note", wrap=True))
         layout.addWidget(rule())
         layout.addWidget(self._check("CheckBox_is_use_power", "使用即将到期的体力药"))
         day = self._combo("ComboBox_power_day", [f"{i} 天内" for i in range(1, 7)], "选择天数")
         day.setMinimumWidth(160)
         day.setAccessibleName("体力药到期时间")
-        layout.addLayout(row(label("仅使用以下天数内到期的药品", "note"), None, day))
+        layout.addLayout(row(label("体力药到期时间", "note"), None, day))
         self.power_status = label("", "warning", wrap=True)
         layout.addWidget(self.power_status)
         layout.addStretch(1)

@@ -9,14 +9,14 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QCoreApplication
+from PyQt5.QtCore import QCoreApplication, QRect
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from app.common.config import config
 from app.common.setting import AGREEMENT_URL
 from app.view import home
-from app.view.main_window import MainWindow
+from app.view.main_window import MainWindow, _window_placement
 
 
 class DailyFlow(unittest.TestCase):
@@ -103,6 +103,36 @@ class DailyFlow(unittest.TestCase):
             for value in ("1", True, 1.0, 8, None):
                 self.option(key, value)
                 self.assertEqual(getattr(config, key).value, -1)
+
+    def test_invalid_old_power_index_does_not_enable_the_new_event_route(self):
+        option = config.ComboBox_power_usage
+        config.CheckBox_is_use_power.value = True
+        config.ComboBox_power_day.value = 0
+        selected = {"CheckBox_use_power_4"}
+        for saved in (0, -1, 2, "2", 2.0, "event", True, 1.0, None, [2], {}):
+            with self.subTest(saved=saved):
+                option.deserializeFrom(saved)
+                self.assertIn(option.value, (-1, 0))
+                self.assertEqual(home.daily_queue(selected, self.log), [])
+        option.deserializeFrom(1)
+        self.assertEqual(option.value, 1)
+        self.assertEqual(home.daily_queue(selected, self.log), [("体力消耗", home.UsePowerModule)])
+        self.game.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_saved_window_position_fits_after_resolution_scale_or_monitor_change(self):
+        main = QRect(0, 0, 1536, 824)
+        side = QRect(-800, -40, 800, 484)
+        for saved, expected in (([125, 10], main), ([1520, 780], main), ([-200, -30], side),
+                                ([3100, 450], main), ([10**100, 1], main), (None, main), ([True, False], main)):
+            with self.subTest(saved=saved):
+                screen, bounds = _window_placement(saved, [main, side])
+                self.assertEqual(screen, expected)
+                self.assertTrue(expected.contains(bounds))
+                if saved == [125, 10]:
+                    self.assertEqual(bounds, QRect(125, 10, 1190, 800))
+                if expected == side:
+                    self.assertEqual(bounds, side)
 
     def test_empty_options_do_not_start_game_or_connect(self):
         config.CheckBox_open_game_directly.value = True
@@ -274,6 +304,13 @@ class DailyFlow(unittest.TestCase):
         self.assertFalse(page.ComboBox_power_day.isEnabled())
         page.CheckBox_is_use_power.setChecked(True)
         self.assertTrue(page.ComboBox_power_day.isEnabled())
+        page.ComboBox_power_usage.setCurrentIndex(2)
+        self.assertTrue(page.CheckBox_is_use_power.isEnabled())
+        self.assertTrue(page.ComboBox_power_day.isEnabled())
+        self.assertIn("期限", page.rows[3].detail)
+        page.ComboBox_power_day.setCurrentIndex(2)
+        self.assertIn("活动后勤", page.rows[3].detail)
+        self.assertIn("3 天内", page.rows[3].detail)
         page.ComboBox_power_usage.setCurrentIndex(0)
         self.assertFalse(page.ComboBox_power_day.isEnabled())
         self.assertFalse(page.CheckBox_is_use_power.isEnabled())

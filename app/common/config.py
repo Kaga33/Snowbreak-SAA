@@ -55,6 +55,18 @@ class DailyIndexValidator(OptionsValidator):
         return type(value) is int and super().validate(value)
 
 
+class PowerUsageSerializer(ConfigSerializer):
+    """活动后勤使用独立标识，旧配置里无效的数字 2 不能因新增选项变成刷取授权。"""
+
+    def serialize(self, value):
+        return "event_logistics" if value == 2 else value
+
+    def deserialize(self, value):
+        if value == "event_logistics":
+            return 2
+        return value if type(value) is int and value in (-1, 0, 1) else -1
+
+
 class ShopLimitValidator(ConfigValidator):
     """损坏、越界或布尔值不能被截断成可用的消费额度。"""
 
@@ -142,7 +154,7 @@ class Config(QConfig):
     ComboBox_power_day = OptionsConfigItem("home_interface_power", "ComboBox_power_day", -1,
                                            DailyIndexValidator([-1, 0, 1, 2, 3, 4, 5]))
     ComboBox_power_usage = OptionsConfigItem("home_interface_power", "ComboBox_power_usage", -1,
-                                             DailyIndexValidator([-1, 0, 1]))
+                                             DailyIndexValidator([-1, 0, 1, 2]), PowerUsageSerializer())
     CheckBox_is_use_power = ConfigItem("home_interface_power", "CheckBox_is_use_power", False, DailySwitchValidator())
 
     LineEdit_c1 = ConfigItem("home_interface_person", "LineEdit_c1", "")

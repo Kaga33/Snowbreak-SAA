@@ -73,6 +73,18 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(set(data), {"version", "collect_only", "ms", "rows", "started", "outcome", "reason"})
             self.assertEqual(set(data["rows"][0]), {"name", "state", "detail", "ms"})
 
+    def test_old_logistics_name_is_readable_but_cannot_duplicate_the_new_task(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daily.json"
+            names = ("体力消耗", "任务奖励")
+            run = RunReport(["常规后勤", "任务奖励"])
+            run.finish("stopped")
+            run.save(path)
+            self.assertEqual(RunReport.load(names, path).as_text(), run.as_text())
+            run.rows[1].name = "体力消耗"
+            run.save(path)
+            self.assertIsNone(RunReport.load(names, path))
+
     def test_corrupt_or_foreign_reports_are_ignored(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "daily.json"

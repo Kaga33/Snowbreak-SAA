@@ -11,19 +11,19 @@ import cv2  # noqa: F401  在隔离 sys.modules 前加载原生扩展，防止�
 
 if __package__:
     from .test_daily_steps import Frames
+    from .test_daily_tasks import INCOMPLETE, QUICK_DIALOG, QUICK_ENTRY
     from .test_daily_tasks import LOGISTICS_STAGE as STAGE
-    from .test_daily_tasks import QUICK_DIALOG
     from .test_daily_tasks import Frames as TaskFrames
 else:
     from test_daily_steps import Frames
+    from test_daily_tasks import INCOMPLETE, QUICK_DIALOG, QUICK_ENTRY
     from test_daily_tasks import LOGISTICS_STAGE as STAGE
-    from test_daily_tasks import QUICK_DIALOG
     from test_daily_tasks import Frames as TaskFrames
 
 
 MODULES = Path(__file__).resolve().parents[1] / "app/modules"
 TASK_HOME = {"visible": ["主页"], "buttons": ["任务"]}
-BATTLE = ({"buttons": ["速战"]}, QUICK_DIALOG, QUICK_DIALOG, {"buttons": ["完成"]})
+BATTLE = (QUICK_ENTRY, QUICK_DIALOG, QUICK_DIALOG, {"buttons": ["完成"]})
 STORY = (["快速作战", "最大"], ["快速作战", "开始作战"], ["完成"], ["故事"])
 
 
@@ -204,7 +204,7 @@ class DailyReasonsTests(unittest.TestCase):
 
     def test_logistics_disabled_mode_exhaustion_and_cost_prompt(self):
         self.config.ComboBox_power_usage.value = 0
-        self.assert_result(self.use_power(TaskFrames(), self.log), None, "活动材料本已停用")
+        self.assert_result(self.use_power(TaskFrames(), self.log), None, "当前设置不消耗体力")
         self.config.ComboBox_power_usage.value = 1
         game = TaskFrames(*STAGE, {"visible": ["恢复感知"]})
         self.assert_result(self.use_power(game, self.log), True, "感知不足", "未确认速战完成")
@@ -228,7 +228,7 @@ class DailyReasonsTests(unittest.TestCase):
         for frame, expected, reason in (({}, True, "未触发接收"), ({"buttons": ["接收"]}, True, "已点击接收"),
                                         (None, False, "截图失败"), ({"visible": ["购买"]}, False, "消费提示")):
             with self.subTest(frame=frame):
-                game = TaskFrames(*STAGE, *BATTLE, frame, {}, {})
+                game = TaskFrames(*STAGE, *BATTLE, frame, {}, {}, {}, INCOMPLETE, INCOMPLETE)
                 self.assert_result(self.use_power(game, self.log), expected, "速战完成", reason)
 
 

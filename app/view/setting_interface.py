@@ -82,8 +82,8 @@ class SettingInterface(ScrollArea):
         self.zoomCard = ComboBoxSettingCard(
             config.dpiScale,
             FIF.ZOOM,
-            self.tr("Interface zoom"),
-            self.tr("Change the size of widgets and fonts"),
+            "助手界面缩放",
+            "只调整助手的控件和字体大小，重启后生效。",
             texts=[
                 "100%", "125%", "150%", "175%", "200%",
                 self.tr("Use system setting")
@@ -103,7 +103,7 @@ class SettingInterface(ScrollArea):
         self.aboutSoftwareGroup = SettingCardGroup(
             self.tr("软件相关"), self.scrollWidget)
         self.dailyCard = SettingCard(
-            FIF.CALENDAR, "日常模式", "跳过限时活动和凭证，不再请求上游活动配置。", self.aboutSoftwareGroup,
+            FIF.CALENDAR, "日常模式", "任务奖励仅领日常和定期。活动后勤可在「体力消耗」中选择。", self.aboutSoftwareGroup,
         )
         self.serverCard = ComboBoxSettingCard(
             config.server_interface,
@@ -130,14 +130,14 @@ class SettingInterface(ScrollArea):
         self.saveScaleCacheCard = SwitchSettingCard(
             FIF.SAVE,
             self.tr('保存缩放比例数据'),
-            '如果你的游戏窗口固定使用，可以选择保存，这样运行会匹配得更快，如果窗口大小经常变化则取消勾选',
+            '按游戏窗口尺寸分别保存图像匹配比例。',
             configItem=config.saveScaleCache,
             parent=self.aboutSoftwareGroup
         )
         self.autoScaling = SwitchSettingCard(
             FIF.BACK_TO_WINDOW,
             self.tr('自动缩放比例'),
-            '启动任务时，游戏画面比例不符合 16:9 则尝试调整至 1920 × 1080。日常结束后还原。',
+            '游戏非 16∶9 时尝试调至 1920 × 1080，结束后还原。',
             configItem=config.autoScaling,
             parent=self.aboutSoftwareGroup
         )

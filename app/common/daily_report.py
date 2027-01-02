@@ -165,11 +165,13 @@ class RunReport:
             seen = set()
             for raw in data["rows"]:
                 row = TaskResult(**raw)
-                if (row.name not in names or row.name in seen or row.state not in FINISHED
+                # 保留旧报告的原任务名，新旧名称不能在同一轮重复出现。
+                key = "体力消耗" if row.name == "常规后勤" and "体力消耗" in names else row.name
+                if (key not in names or key in seen or row.state not in FINISHED
                         or not text(row.detail) or not duration(row.ms)):
                     return None
                 result.rows.append(row)
-                seen.add(row.name)
+                seen.add(key)
             return result
         except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
             return None

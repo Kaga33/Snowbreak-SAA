@@ -401,7 +401,8 @@ class Automation:
             temp = ImageUtils.extract_letters(temp, letter, thr)
         try:
             # ImageUtils.show_ndarray(temp, title="find_image_element")
-            matches = matcher.match(template, temp)
+            matches = matcher.match(template, temp, client_size=self.first_screenshot.shape[1::-1],
+                                    threshold=threshold)
             if len(matches) >= 1:
                 x, y, w, h, conf = matches[0]
                 if conf >= threshold or threshold is None:
@@ -759,15 +760,18 @@ class Automation:
         - 匹配的数量，或在出错时返回 None。
         """
         try:
+            client_size = None
             if isinstance(target, str):
                 target = ImageUtils.read_image(target)
+            elif self.first_screenshot is not None:
+                client_size = self.first_screenshot.shape[1::-1]
             temp = target
             if extract:
                 letter = extract[0]
                 thr = extract[1]
                 temp = ImageUtils.extract_letters(temp, letter, thr)
             # ImageUtils.show_ndarray(temp, title="find_image_and_count")
-            matches = matcher.match(template, temp)
+            matches = matcher.match(template, temp, client_size=client_size)
             if is_log:
                 if len(matches) > 0:
                     for i in range(len(matches)):

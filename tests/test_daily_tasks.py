@@ -31,6 +31,8 @@ FIRST_MAP = {"visible": [HEADING, ("普通", 610, 607), ("困难", 1024, 494),
                          ("恐惧", 1440, 608), ("噩梦", 1859, 494)]}
 LAST_MAP = {"visible": [HEADING, ("恐惧", 57, 607), ("噩梦", 475, 495), ("深渊", 891, 607)]}
 LOGISTICS_STAGE = (ROUTINE, CARD, CARD, LAST_MAP, LAST_MAP)
+QUICK_ENTRY = {"visible": [("深渊浴火之战", 1516, 117), ("速战", 1488, 1013)]}
+INCOMPLETE = {"visible": [HEADING, ("选择小队", 120, 980), ("申请进度20/100", 460, 974), ("未完成", 948, 978)]}
 QUICK_DIALOG = {"visible": [("快速作战", 960, 265), ("最大", 1282, 717), ("开始作战", 960, 834),
                             ("6", 906, 717), ("-240", 1010, 374)]}
 
@@ -42,10 +44,12 @@ class Frames:
 
     def __init__(self, *frames):
         self.frames = iter(frames)
+        self.first_screenshot = None
         self.actions = []
         self.targets = []
         self.verified_scroll = Mock(return_value=True)
-        self.input_handler = SimpleNamespace(navigation_context=Mock(return_value=None))
+        self.input_handler = SimpleNamespace(navigation_context=Mock(return_value=None),
+                                             last_input=lambda: self._input_at_capture)
 
     def take_screenshot(self):
         self.frame = next(self.frames)
@@ -118,10 +122,16 @@ class Frames:
     def press_key(self, key):
         self.actions.append(key)
 
+    def verified_escape(self, deadline):
+        if not deadline or self._input_at_capture is None:
+            raise AssertionError("返回键必须核对当前帧和截止时间")
+        self.press_key("esc")
+        return True
+
 
 class DailyTasksTests(unittest.TestCase):
     STAGE = LOGISTICS_STAGE
-    START: ClassVar = {"buttons": ["速战"]}
+    START: ClassVar = QUICK_ENTRY
     DIALOG = QUICK_DIALOG
 
     def setUp(self):
@@ -163,7 +173,7 @@ class DailyTasksTests(unittest.TestCase):
     def test_activity_and_bad_modes_never_touch_the_game_even_with_medicine_enabled(self):
         self.config.CheckBox_is_use_power.value = True
         self.config.ComboBox_power_day.value = 0
-        for mode in (0, -1, 2, None, "1", True, 1.0):
+        for mode in (0, -1, 3, None, "1", True, 1.0, 2.0, "event_logistics"):
             with self.subTest(mode=mode):
                 self.config.ComboBox_power_usage.value = mode
                 self.assert_power_skipped()
@@ -182,7 +192,8 @@ class DailyTasksTests(unittest.TestCase):
     def test_logistics_does_not_collect_activity_rewards(self):
         auto = Frames(
             *self.STAGE, self.START, self.DIALOG, self.DIALOG,
-            {"buttons": ["完成"]}, {"buttons": ["接收"]}, {"buttons": ["接收活动奖励"]}, {},
+            {"buttons": ["完成"]}, {"buttons": ["接收"]}, {"buttons": ["接收活动奖励"]}, self.START,
+            {}, INCOMPLETE, INCOMPLETE,
         )
         self.assertEqual(self.reason(), "")
         self.assertTrue(self.power(auto, self.log).run())
@@ -268,7 +279,7 @@ class DailyTasksTests(unittest.TestCase):
         self.assertFalse(module.run())
         self.assertEqual(auto.actions, ["home", (1586, 493)])
         self.assertIn("已点「战斗」", module.report_detail)
-        self.log.error.assert_called_once_with("刷常规后勤超时")
+        self.log.error.assert_called_once_with("等待常规行动入口超时")
 
     def test_battle_and_menu_click_once_through_lag_and_visible_home_anchors(self):
         auto = Frames(BATTLE, BATTLE, {}, MENU, MENU, {}, *self.STAGE, {"visible": ["恢复感知"]})
@@ -557,7 +568,7 @@ class DailyTasksTests(unittest.TestCase):
 
     def test_abyss_waits_for_empty_transition_without_reselecting_maximum(self):
         one = {"visible": [*self.DIALOG["visible"][:3], ("1", 906, 717), ("-40", 1010, 374)]}
-        auto = Frames(*self.STAGE, self.START, one, {}, one, {"buttons": ["完成"]}, {}, {}, {})
+        auto = Frames(*self.STAGE, self.START, one, {}, one, {"buttons": ["完成"]}, {}, {}, {}, INCOMPLETE, INCOMPLETE)
         task = self.power(auto, self.log)
         self.assertTrue(task.run())
         self.assertEqual(task._quick_cost, 40)

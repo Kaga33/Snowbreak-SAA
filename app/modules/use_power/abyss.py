@@ -1,4 +1,4 @@
-"""只在常规行动的后勤关卡中定位「浴火之战 → 深渊」。"""
+"""常规行动的两张后勤卡及难度地图。所有位置均为当前帧的 1080p 等效坐标。"""
 from dataclasses import dataclass
 
 from app.common.screen_labels import crop, positioned_labels
@@ -12,6 +12,9 @@ BOARD = (0, 373, 1920, 735)
 LOWER = (0, 556, 1920, 669)
 LEVELS = ("简单", "普通", "困难", "恐惧", "噩梦", "深渊")
 BLOCKED = ("活动", "凭证", "限时", "购买", "兑换", "付费", "充值", "支付", "恢复感知", "快速作战")
+REGULAR = "浴火之战"
+EVENT = "炼心之战"
+CATEGORIES = {REGULAR: "后勤获取", EVENT: "活动后勤获取"}
 
 
 @dataclass(frozen=True)
@@ -51,10 +54,11 @@ def _one(rows, target):
     return None
 
 
-def read_entry(auto, rect, name):
+def read_entry(auto, rect, name, *, padding=(20, 12)):
     """大厅「战斗」会随背景变色。直接在原图读字，留边时仍要求文字中心位于入口内。"""
     left, top, right, bottom = rect
-    for area in (rect, (left - 20, top - 12, min(1920, right + 20), min(1080, bottom + 12))):
+    dx, dy = padding
+    for area in (rect, (left - dx, top - dy, min(1920, right + dx), min(1080, bottom + dy))):
         rows = _labels(auto, area)
         if rows is None or _blocked(rows):
             return None
@@ -66,36 +70,41 @@ def read_entry(auto, rect, name):
     return None
 
 
-def read_card(auto):
+def read_card(auto, stage=REGULAR):
     """每帧复核底部页签。关卡名、类别必须在同一列，不点击邻近关卡。"""
     tab = _labels(auto, ROUTINE_TAB)
     if not tab or _blocked(tab) or not _one(tab, "常规行动"):
         return None
     cards = _labels(auto, CARDS)
-    if cards is None:
+    if cards is None or stage not in CATEGORIES:
         return None
-    if not any("浴火之战" in name or "后勤获取" in name for name, *_ in cards):
+    if not any(stage in name or CATEGORIES[stage] in name for name, *_ in cards):
         return None if _blocked(cards) else Position("", 0, 0)
-    card = _one(cards, "浴火之战")
+    card = _one(cards, stage)
     if not card:
         return None
     # 相邻卡片也会包含“后勤获取”字样。先按唯一的关卡名确定列，再核对该列的完整类别。
-    category = _one([row for row in cards if abs(row[2] - card.x) <= 40], "后勤获取")
-    if not category or not 48 <= card.y - category.y <= 112 or not 770 <= card.y <= 865:
+    column = [row for row in cards if abs(row[2] - card.x) <= 40]
+    category = _one(column, CATEGORIES[stage])
+    if (not category or not 48 <= card.y - category.y <= 112 or not 770 <= card.y <= 865
+            or any(name in text and name != stage for name in CATEGORIES for text, *_ in column)
+            or sum("后勤获取" in text for text, *_ in column) != 1):
         return None
-    # “活动后勤获取”会与常规关卡并排显示。只排除已经明确属于另一列的类别行。
+    # 仅在同列已匹配的活动类别，或明确相隔一列的活动类别中允许“活动”。
     remaining = [row for row in cards if not (
-        row[0] == "活动后勤获取" and .9 <= row[1] <= 1 and abs(row[2] - card.x) >= 300
+        row[0] == CATEGORIES[EVENT] and .9 <= row[1] <= 1
+        and (abs(row[2] - card.x) <= 40 if stage == EVENT else abs(row[2] - card.x) >= 300)
         and abs(row[3] - category.y) <= 20
     )]
     return None if _blocked(remaining) else card
 
 
-def read_map(auto):
+def read_map(auto, stage=REGULAR):
     """验证本帧的标题、交错排列的难度以及下排文字，最后保留下排的原始识别框。"""
     heading = _labels(auto, HEADING)
-    title = _one(heading, "浴火之战") if heading else None
-    if not title or abs(title.x - 132) > 50 or abs(title.y - 209) > 32 or _blocked(heading):
+    title = _one(heading, stage) if heading and stage in CATEGORIES else None
+    if (not title or abs(title.x - 132) > 50 or abs(title.y - 209) > 32 or _blocked(heading)
+            or any(text in CATEGORIES and text != stage for text, *_ in heading)):
         return None
     board = _labels(auto, BOARD)
     lower = _labels(auto, LOWER)
